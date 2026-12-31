@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Keep the fork's settings, session database and update channel separate from stable Zed.
+set -euo pipefail
+
+root="$(dirname "$(dirname "$(readlink -f "$0")")")"
+binary="$root/target/debug/zed"
+profile="${XDG_DATA_HOME:-$HOME/.local/share}/zed-personal"
+
+if [[ ! -x "$binary" ]]; then
+    printf 'Build the personal editor first: cd %q && cargo build --locked -p zed --bin zed\n' "$root" >&2
+    exit 1
+fi
+if [[ -z "${DISPLAY:-}" ]]; then
+    printf '%s\n' 'Zed Personal requires X11 or XWayland. No DISPLAY was found.' >&2
+    exit 1
+fi
+
+# Development builds watch the checkout for grammar changes. Resolve user
+# paths before switching to that directory, including paths with spaces.
+paths=()
+for path in "$@"; do
+    case "$path" in
+        /*) paths+=("$path") ;;
+        *) paths+=("$PWD/$path") ;;
+    esac
+done
+cd "$root"
+unset WAYLAND_DISPLAY WAYLAND_SOCKET
+export ZED_RELEASE_CHANNEL=dev
+export ZED_UPDATE_EXPLANATION="This is a personal build. Update the source checkout and rebuild it."
+exec "$binary" --user-data-dir "$profile" -- "${paths[@]}"
