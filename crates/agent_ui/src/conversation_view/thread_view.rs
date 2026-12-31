@@ -924,6 +924,19 @@ pub fn open_markdown_in_workspace(
     window: &mut Window,
     cx: &mut App,
 ) -> Task<Result<()>> {
+    open_markdown_at(title, markdown, None, workspace, window, cx)
+}
+
+pub(crate) fn open_markdown_at(
+    title: String,
+    markdown: String,
+    selection: Option<std::ops::Range<usize>>,
+    workspace: Entity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Task<Result<()>> {
+    use multi_buffer::MultiBufferOffset;
+
     let markdown_language_task = workspace
         .read(cx)
         .app_state()
@@ -948,19 +961,27 @@ pub fn open_markdown_in_workspace(
         workspace.update_in(cx, |workspace, window, cx| {
             let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title.clone()));
 
-            workspace.add_item_to_active_pane(
-                Box::new(cx.new(|cx| {
-                    let mut editor =
-                        Editor::for_multibuffer(buffer, Some(project.clone()), window, cx);
-                    editor.set_breadcrumb_header(title);
-                    editor.disable_mouse_wheel_zoom();
-                    editor
-                })),
-                None,
-                true,
-                window,
-                cx,
-            );
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::for_multibuffer(buffer, Some(project.clone()), window, cx);
+                editor.set_breadcrumb_header(title);
+                editor.disable_mouse_wheel_zoom();
+                editor
+            });
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            if let Some(range) = selection {
+                editor.update(cx, |editor, cx| {
+                    editor.change_selections(
+                        SelectionEffects::scroll(Autoscroll::center()),
+                        window,
+                        cx,
+                        |selections| {
+                            selections.select_ranges([
+                                MultiBufferOffset(range.start)..MultiBufferOffset(range.end)
+                            ]);
+                        },
+                    );
+                });
+            }
         })?;
         anyhow::Ok(())
     })

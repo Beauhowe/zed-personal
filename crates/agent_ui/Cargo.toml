@@ -57,6 +57,7 @@ feature_flags.workspace = true
 file_icons.workspace = true
 fs.workspace = true
 futures.workspace = true
+futures-lite.workspace = true
 fuzzy.workspace = true
 fuzzy_nucleo.workspace = true
 git.workspace = true
@@ -89,6 +90,7 @@ project.workspace = true
 prompt_store.workspace = true
 proto.workspace = true
 rand.workspace = true
+regex = { workspace = true, features = ["unicode-case"] }
 release_channel.workspace = true
 remote.workspace = true
 remote_connection.workspace = true

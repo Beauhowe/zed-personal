@@ -1,4 +1,5 @@
 mod memory;
+mod search;
 
 use std::{
     ops::Range,
@@ -23,7 +24,7 @@ use workspace::{ModalView, Workspace};
 use crate::{
     AgentPanel, ExternalSourcePrompt, conversation_backup as backup,
     conversation_files::{self, Record},
-    open_markdown_in_workspace,
+    conversation_view::open_markdown_at,
     thread_import::codex_history,
     thread_metadata_store::{
         ThreadId, ThreadMetadata, ThreadMetadataStore, list_thread_metadata_from_connection,
@@ -38,6 +39,7 @@ enum Source {
     Files,
     Backups,
     Memory,
+    Search,
 }
 
 #[derive(Clone)]
@@ -222,6 +224,7 @@ pub struct ConversationCenter {
     confirm_remove: Option<String>,
     backup_enabled: Option<bool>,
     memory: Option<memory::ProjectMemory>,
+    full_text: search::FullText,
 }
 
 impl ConversationCenter {
@@ -264,6 +267,7 @@ impl ConversationCenter {
             confirm_remove: None,
             backup_enabled: None,
             memory: None,
+            full_text: search::FullText::default(),
         };
         if let Some(id) = backup_session {
             center.source = Source::Backups;
@@ -282,6 +286,10 @@ impl ConversationCenter {
     }
 
     fn filter(&mut self, cx: &mut Context<Self>) {
+        if self.source == Source::Search {
+            self.search_local(cx);
+            return;
+        }
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
         self.filtered = self
             .entries
@@ -357,11 +365,22 @@ impl ConversationCenter {
             return;
         }
         self.memory = None;
+        self.full_text = search::FullText::default();
         // A slow agent must not block the local library or replace a different tab's results.
         self.pending_scan = None;
         self.source = source;
-        self.search
-            .update(cx, |editor, cx| editor.clear(window, cx));
+        self.search.update(cx, |editor, cx| {
+            editor.clear(window, cx);
+            editor.set_placeholder_text(
+                if source == Source::Search {
+                    "搜索本地正文、标题、项目路径或会话 ID"
+                } else {
+                    "搜索对话标题、项目路径或会话 ID"
+                },
+                window,
+                cx,
+            );
+        });
         if source != Source::Memory {
             window.focus(&self.search.read(cx).focus_handle(cx), cx);
         }
@@ -372,6 +391,7 @@ impl ConversationCenter {
             Source::Files => self.update_files(Vec::new(), None, cx),
             Source::Backups => self.update_backups(None, None, cx),
             Source::Memory => self.load_memory(window, cx),
+            Source::Search => {}
             Source::Stable | Source::Codex => {
                 let request = if source == Source::Stable {
                     cx.background_spawn(async { stable_history(paths::data_dir()) })
@@ -457,7 +477,10 @@ impl ConversationCenter {
             let root = library();
             let message = if let Some(id) = remove {
                 conversation_files::remove(&root, &id)?;
-                "已移除本地副本，原始文件未改动。".to_owned()
+                match backup::clear_mark(&backup::root(), &format!("file:{id}")) {
+                    Ok(()) => "已移除本地副本，原始文件未改动。".to_owned(),
+                    Err(error) => format!("副本已移除，收藏和分类清理失败。{error}"),
+                }
             } else if !paths.is_empty() {
                 let report = conversation_files::import(&root, &paths)?;
                 format!(
@@ -548,20 +571,26 @@ impl ConversationCenter {
             if let Some(enabled) = enabled {
                 backup::set_enabled(&root, enabled)?;
             }
+            let mut warning = None;
             if let Some(id) = remove {
                 backup::remove(&root, &id)?;
+                if let Err(error) = backup::clear_mark(&root, &format!("backup:{id}")) {
+                    warning = Some(format!("备份已移除，收藏和分类清理失败。{error}"));
+                }
             }
-            anyhow::Ok((backup::is_enabled(&root)?, backup::list(&root)?))
+            anyhow::Ok((backup::is_enabled(&root)?, backup::list(&root)?, warning))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok((enabled, records)) => {
+                    Ok((enabled, records, warning)) => {
                         this.backup_enabled = Some(enabled);
                         this.entries = records.into_iter().map(Entry::Backup).collect();
-                        this.status = if !enabled {
+                        this.status = if let Some(warning) = warning {
+                            warning.into()
+                        } else if !enabled {
                             "自动备份已暂停，已有副本仍可使用。".into()
                         } else if let Some(error) =
                             cx.try_global::<BackupStatus>().and_then(|s| s.0.as_ref())
@@ -597,22 +626,7 @@ impl ConversationCenter {
             _ => None,
         };
         self.open_document(
-            move || match entry {
-                Entry::File(file) => {
-                    Ok((file.title, conversation_files::read(&library(), &file.id)?))
-                }
-                Entry::Backup(record) => {
-                    let snapshot = backup::read(&backup::root(), &record.id)?;
-                    ensure!(
-                        snapshot.project == record.project
-                            && snapshot.session_id == record.session_id,
-                        "备份已变化，请重新加载"
-                    );
-                    let text = memory::transcript(&snapshot);
-                    Ok((snapshot.title, text))
-                }
-                Entry::Thread(_) => anyhow::bail!("请选择本地副本"),
-            },
+            move || entry.read_copy(&library(), &backup::root()),
             project,
             continue_chat,
             window,
@@ -630,20 +644,26 @@ impl ConversationCenter {
     ) {
         self.busy = true;
         cx.notify();
+        let query = self.full_text.query.clone();
         let task = cx.background_spawn(async move {
-            let (title, text) = read()?;
+            let (title, mut text) = read()?;
+            let selection = if !continue_chat && let Some(query) = query {
+                search::locate(&query, &mut text)
+            } else {
+                None
+            };
             let draft = if continue_chat {
                 Some(handoff(&text).context("该对话没有可接续的内容")?)
             } else {
                 None
             };
-            anyhow::Ok((title, text, draft))
+            anyhow::Ok((title, text, draft, selection))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
-                let result = result.and_then(|(title, text, draft)| {
+                let result = result.and_then(|(title, text, draft, selection)| {
                     let workspace = this.local_workspace(cx)?;
                     if let Some(expected) = project {
                         ensure!(
@@ -661,7 +681,7 @@ impl ConversationCenter {
                             panel.update(cx, |panel, cx| panel.new_codex_draft(draft, window, cx));
                         });
                     } else {
-                        open_markdown_in_workspace(title, text, workspace, window, cx)
+                        open_markdown_at(title, text, selection, workspace, window, cx)
                             .detach_and_log_err(cx);
                         cx.emit(DismissEvent);
                     }
@@ -703,6 +723,9 @@ impl ConversationCenter {
             .filter_map(|position| {
                 let index = *self.filtered.get(position)?;
                 let entry = self.entries.get(index)?;
+                if self.source == Source::Search {
+                    return self.search_row(index, entry, cx);
+                }
                 let (icon, action) = match entry {
                     Entry::Thread(_) if self.source == Source::History => (IconName::Chat, "打开"),
                     Entry::Thread(_) => (IconName::Download, "导入"),
@@ -815,6 +838,9 @@ impl ModalView for ConversationCenter {
 }
 impl Focusable for ConversationCenter {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if let Some(editor) = self.full_text.category_editor() {
+            return editor.read(cx).focus_handle(cx);
+        }
         if let Some(memory) = &self.memory {
             return memory.editor.read(cx).focus_handle(cx);
         }
@@ -827,6 +853,8 @@ impl Render for ConversationCenter {
         let count = self.filtered.len();
         let file_mode = self.source == Source::Files;
         let backup_mode = self.source == Source::Backups;
+        let searching = self.source == Source::Search;
+        let editing = self.full_text.category_editor().is_some();
         let scanning = matches!(self.source, Source::Codex | Source::Stable);
         let height =
             (window.viewport_size().height * 0.48).min(rems(25.).to_pixels(window.rem_size()));
@@ -837,6 +865,7 @@ impl Render for ConversationCenter {
             (Source::Files, "本地文件"),
             (Source::Backups, "自动备份"),
             (Source::Memory, "项目记忆"),
+            (Source::Search, "全文搜索"),
         ];
         v_flex()
             .id("conversation-center")
@@ -845,7 +874,13 @@ impl Render for ConversationCenter {
             .max_w(window.viewport_size().width * 0.94)
             .elevation_3(cx)
             .overflow_hidden()
-            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                if this.full_text.category_editor().is_some() {
+                    this.close_category(window, cx);
+                } else {
+                    cx.emit(DismissEvent);
+                }
+            }))
             .child(
                 h_flex()
                     .justify_between()
@@ -858,7 +893,7 @@ impl Render for ConversationCenter {
                             .child(Icon::new(IconName::HistoryRerun).color(Color::Accent))
                             .child(Label::new("AI 对话管理中心").weight(gpui::FontWeight::SEMIBOLD))
                             .child(
-                                Label::new("v0.3")
+                                Label::new("v0.4")
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             ),
@@ -890,28 +925,31 @@ impl Render for ConversationCenter {
             })
             .when(self.source != Source::Memory, |center| {
                 center
-                    .child(
-                        h_flex()
-                            .mx_3()
-                            .my_2()
-                            .p_1p5()
-                            .gap_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(cx.theme().colors().border)
-                            .bg(cx.theme().colors().editor_background)
-                            .child(
-                                Icon::new(IconName::MagnifyingGlass)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(div().min_w_0().flex_1().child(self.search.clone()))
-                            .child(
-                                Label::new(format!("{count} 条"))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            ),
-                    )
+                    .when(!editing, |center| {
+                        center.child(
+                            h_flex()
+                                .mx_3()
+                                .my_2()
+                                .p_1p5()
+                                .gap_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(cx.theme().colors().border)
+                                .bg(cx.theme().colors().editor_background)
+                                .child(
+                                    Icon::new(IconName::MagnifyingGlass)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(div().min_w_0().flex_1().child(self.search.clone()))
+                                .child(
+                                    Label::new(format!("{count} 条"))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                ),
+                        )
+                    })
+                    .when(searching, |center| center.child(self.search_toolbar(cx)))
                     .child(
                         v_flex()
                             .id("center-results")
@@ -921,6 +959,8 @@ impl Render for ConversationCenter {
                             .when(count == 0, |view| {
                                 let hint = if self.busy || self.pending_scan.is_some() {
                                     "正在读取…"
+                                } else if searching {
+                                    self.full_text.empty_hint()
                                 } else if !self.entries.is_empty() {
                                     "未找到匹配的记录"
                                 } else if file_mode {
