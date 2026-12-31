@@ -820,9 +820,55 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
 
 pub enum AcpServerViewEvent {
     ActiveThreadChanged,
+    StartNewSession,
 }
 
 impl EventEmitter<AcpServerViewEvent> for ConversationView {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionLoadIssue {
+    Missing,
+    ActiveWriter,
+}
+
+impl SessionLoadIssue {
+    fn from_error(error: &anyhow::Error, session_id: &acp_v2::SessionId) -> Option<Self> {
+        // ACP v1 shares the session load task and wraps its error in an Arc.
+        // Look through that wrapper before inspecting the protocol code and data.
+        let error = error
+            .downcast_ref::<Arc<anyhow::Error>>()
+            .map_or(error, Arc::as_ref);
+        if let Some(protocol) = ProtocolErrorInfo::from_error(error) {
+            let field = |key: &str| protocol.data?.get(key)?.as_str();
+            if field("reason") == Some("thread_active_writer") {
+                return Some(Self::ActiveWriter);
+            }
+            // ACP uses the same resource-not-found code for sessions and files.
+            if protocol.code == i32::from(acp_v2::ErrorCode::ResourceNotFound) {
+                return match field("sessionId") {
+                    Some(id) => (id == session_id.0.as_ref()).then_some(Self::Missing),
+                    None => Self::from_message(protocol.message),
+                };
+            }
+        }
+        Self::from_message(&format!("{error:#}"))
+    }
+
+    fn from_message(message: &str) -> Option<Self> {
+        // ACP adapters can return either the structured reason or just its display text.
+        let message = message.to_ascii_lowercase();
+        if message.contains("thread_active_writer")
+            || message.contains("already has an active writer")
+            || message.contains("session is in use by another codex client")
+        {
+            Some(Self::ActiveWriter)
+        } else if message.contains("session not found") || message.contains("session_not_found") {
+            Some(Self::Missing)
+        } else {
+            None
+        }
+    }
+}
 
 pub struct ConversationView {
     agent: Rc<dyn AgentServer>,
@@ -993,6 +1039,7 @@ enum ServerState {
     },
     LoadError {
         error: LoadError,
+        session_issue: Option<SessionLoadIssue>,
     },
     Connected(ConnectedServerState),
 }
@@ -1293,6 +1340,13 @@ impl ConversationView {
         self.reset(window, cx);
     }
 
+    pub(crate) fn session_load_issue(&self) -> Option<SessionLoadIssue> {
+        match &self.server_state {
+            ServerState::LoadError { session_issue, .. } => *session_issue,
+            _ => None,
+        }
+    }
+
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (resume_session_id, work_dirs, title) = self
             .root_thread_view()
@@ -1378,6 +1432,7 @@ impl ConversationView {
                 error: LoadError::Other(
                     "External agents are not yet supported in shared projects.".into(),
                 ),
+                session_issue: None,
             };
         }
         let session_work_dirs = work_dirs.unwrap_or_else(|| project.read(cx).default_path_list(cx));
@@ -1412,7 +1467,7 @@ impl ConversationView {
                 Ok(AgentConnectedState { connection, .. }) => connection,
                 Err(err) => {
                     this.update_in(cx, |this, window, cx| {
-                        this.handle_load_error(err, window, cx);
+                        this.handle_load_error(err, None, window, cx);
                         cx.notify();
                     })
                     .log_err();
@@ -1594,8 +1649,12 @@ impl ConversationView {
                         }
                     }
                     Err(err) => {
+                        let session_issue = resume_session_id
+                            .as_ref()
+                            .and_then(|id| SessionLoadIssue::from_error(&err, id));
                         this.handle_load_error(
                             LoadError::Other(err.to_string().into()),
+                            session_issue,
                             window,
                             cx,
                         );
@@ -1958,7 +2017,13 @@ impl ConversationView {
         .ok();
     }
 
-    fn handle_load_error(&mut self, err: LoadError, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_load_error(
+        &mut self,
+        err: LoadError,
+        session_issue: Option<SessionLoadIssue>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(view) = self.root_thread_view() {
             if view
                 .read(cx)
@@ -1970,7 +2035,13 @@ impl ConversationView {
             }
         }
         self.emit_load_error_telemetry(&err);
-        self.set_server_state(ServerState::LoadError { error: err }, cx);
+        self.set_server_state(
+            ServerState::LoadError {
+                error: err,
+                session_issue,
+            },
+            cx,
+        );
     }
 
     fn handle_agent_servers_updated(
@@ -1984,12 +2055,11 @@ impl ConversationView {
         if self.recovery.is_some() {
             return;
         }
-        // If we're in a LoadError state OR have a thread_error set (which can happen
-        // when agent.connect() fails during loading), retry loading the thread.
-        // This handles the case where a thread is restored before authentication completes.
+        // Refreshing the registry can resolve a startup or authentication error.
+        // It cannot release another client's session or restore a missing one.
         let should_retry = match &self.server_state {
             ServerState::Loading { .. } => false,
-            ServerState::LoadError { .. } => true,
+            ServerState::LoadError { session_issue, .. } => session_issue.is_none(),
             ServerState::Connected(connected) => {
                 connected.auth_state.is_ok() && connected.has_thread_error(cx)
             }
@@ -2377,6 +2447,7 @@ impl ConversationView {
                     LoadError::Other(
                         "Agent connection lost. Reconnect to restore the conversation.".into(),
                     ),
+                    None,
                     window,
                     cx,
                 );
@@ -2396,6 +2467,10 @@ impl ConversationView {
                 self.set_server_state(
                     ServerState::LoadError {
                         error: error.clone(),
+                        session_issue: match error {
+                            LoadError::Other(message) => SessionLoadIssue::from_message(message),
+                            _ => None,
+                        },
                     },
                     cx,
                 );
@@ -3401,6 +3476,7 @@ impl ConversationView {
                                 LoadError::Other(
                                     format!("Failed to copy saved input: {error}").into(),
                                 ),
+                                None,
                                 window,
                                 cx,
                             ),
@@ -3435,24 +3511,80 @@ impl ConversationView {
             LoadError::Other(msg) => ("Failed to Launch", msg.to_string()),
         };
 
+        let issue = self.session_load_issue();
         let action_slot = h_flex()
             .gap_1()
             .child(
-                Button::new("retry-agent-launch", "Retry")
-                    .tooltip(Tooltip::text("Try to restart the agent"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.retry_connection(window, cx);
-                    })),
+                Button::new(
+                    "retry-agent-launch",
+                    if issue.is_some() { "重试" } else { "Retry" },
+                )
+                .tooltip(Tooltip::text(if issue.is_some() {
+                    "重新加载原会话"
+                } else {
+                    "Try to restart the agent"
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.retry_connection(window, cx);
+                })),
             )
             .child(self.create_copy_button(message.clone()))
             .into_any_element();
 
-        Callout::new()
+        let callout = Callout::new()
             .severity(Severity::Error)
             .icon(IconName::XCircleFilled)
+            .actions_slot(action_slot);
+
+        let Some(issue) = issue else {
+            return callout.title(title).description(message).into_any_element();
+        };
+        let (title, help) = match issue {
+            SessionLoadIssue::Missing => (
+                "未找到原会话",
+                "当前代理找不到这条会话。请确认账号和项目目录后重试，或在会话中心查找本地记录。",
+            ),
+            SessionLoadIssue::ActiveWriter => (
+                "会话正被占用",
+                "请先在另一个客户端、终端或编辑器中关闭这条会话，再重试。也可以另开会话继续工作。",
+            ),
+        };
+        callout
             .title(title)
-            .description(message)
-            .actions_slot(action_slot)
+            .description_slot(
+                v_flex()
+                    .gap_1()
+                    .child(div().child(help))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                Button::new("start-new-agent-session", "新建会话")
+                                    .tooltip(Tooltip::text(
+                                        "使用同一代理新建空白会话，保留原记录，不发送消息",
+                                    ))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(AcpServerViewEvent::StartNewSession);
+                                    })),
+                            )
+                            .child(
+                                Button::new("open-conversation-center", "会话中心").on_click(
+                                    |_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(crate::OpenConversationCenter),
+                                            cx,
+                                        );
+                                    },
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(cx.theme().colors().text_muted)
+                            .child(message),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -4445,6 +4577,85 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn test_session_load_issue_checks_shared_acp_v1_error() {
+        let session_id = acp_v2::SessionId::new("missing");
+        for (message, data, expected) in [
+            (
+                "Resource not found",
+                json!({"sessionId": "missing"}),
+                Some(SessionLoadIssue::Missing),
+            ),
+            ("Session not found", json!({"sessionId": "other"}), None),
+            (
+                "Resource not found",
+                json!({"uri": "file:///tmp/session_not_found"}),
+                None,
+            ),
+        ] {
+            let error = agent_client_protocol::Error::new(-32002, message).data(data);
+            let shared_error = anyhow!(Arc::new(anyhow!(error)));
+            assert_eq!(
+                SessionLoadIssue::from_error(&shared_error, &session_id),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_session_load_issue_checks_acp_resource_type_and_session_id() {
+        let session_id = acp_v2::SessionId::new("missing");
+        for error in [
+            anyhow!(acp_v1::Error::session_not_found("missing")),
+            anyhow!(acp_v2::Error::session_not_found("missing")).context("Load failed"),
+            anyhow!(acp_v2::Error::new(-32002, "Session not found: missing")),
+        ] {
+            assert_eq!(
+                SessionLoadIssue::from_error(&error, &session_id),
+                Some(SessionLoadIssue::Missing)
+            );
+        }
+        for error in [
+            anyhow!(acp_v2::Error::session_not_found("another-session")),
+            anyhow!(acp_v1::Error::resource_not_found(Some(
+                "file:///tmp/session_not_found".into()
+            ))),
+            anyhow!(acp_v2::Error::resource_not_found()),
+        ] {
+            assert_eq!(SessionLoadIssue::from_error(&error, &session_id), None);
+        }
+    }
+
+    #[test]
+    fn test_session_load_issues_distinguish_missing_sessions_and_active_writers() {
+        for message in [
+            "Internal error: Session not found: abc",
+            r#"{"reason":"session_not_found"}"#,
+        ] {
+            assert_eq!(
+                SessionLoadIssue::from_message(message),
+                Some(SessionLoadIssue::Missing)
+            );
+        }
+        for message in [
+            r#"Invalid request: {"reason":"thread_active_writer"}"#,
+            "This Codex session is in use by another Codex client",
+            "thread abc already has an active writer",
+        ] {
+            assert_eq!(
+                SessionLoadIssue::from_message(message),
+                Some(SessionLoadIssue::ActiveWriter)
+            );
+        }
+        for message in [
+            "Agent connection lost",
+            "Executable not found",
+            "Authentication required",
+        ] {
+            assert_eq!(SessionLoadIssue::from_message(message), None);
+        }
+    }
+
+    #[test]
     fn test_thread_error_protocol_codes_preserve_context_and_data() {
         let data = json!({"detail": {"retry": false, "values": [1, 2]}});
         for code in [-32603, -32099] {
@@ -5198,6 +5409,7 @@ pub(crate) mod tests {
             view.set_server_state(
                 ServerState::LoadError {
                     error: LoadError::Other("load failed".into()),
+                    session_issue: None,
                 },
                 cx,
             );
@@ -7022,7 +7234,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         conversation_view.read_with(cx, |view, _| {
             assert!(matches!(&view.server_state,
-                ServerState::LoadError { error } if error.to_string().contains("full history replay")
+                ServerState::LoadError { error, .. } if error.to_string().contains("full history replay")
             ));
             assert!(view.recovery.is_some());
         });
@@ -22208,6 +22420,7 @@ pub(crate) mod tests {
                     view.set_server_state(
                         ServerState::LoadError {
                             error: LoadError::Other("replacement".into()),
+                            session_issue: None,
                         },
                         cx,
                     )
@@ -22914,6 +23127,7 @@ pub(crate) mod tests {
                     view.set_server_state(
                         ServerState::LoadError {
                             error: LoadError::Other("replacement".into()),
+                            session_issue: None,
                         },
                         cx,
                     )

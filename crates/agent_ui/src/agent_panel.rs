@@ -55,7 +55,8 @@ use crate::{
     ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
     ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
     conversation_view::{
-        AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
+        AcpServerViewEvent, AcpThreadViewEvent, RootThreadUpdated, SessionLoadIssue, ThreadView,
+        reset_fast_mode_warnings,
     },
     ui::EndTrialUpsell,
 };
@@ -1309,8 +1310,13 @@ impl AgentPanel {
                     if is_draft_active {
                         return None;
                     }
-                    let conversation_view = self.active_conversation_view()?;
-                    let session_id = conversation_view.read(cx).root_session_id.clone()?;
+                    let conversation_view = self.active_conversation_view()?.read(cx);
+                    // Drop only the auto-restore pointer. The history row and the in-memory
+                    // session ID must remain available for a manual retry.
+                    if conversation_view.session_load_issue() == Some(SessionLoadIssue::Missing) {
+                        return None;
+                    }
+                    let session_id = conversation_view.root_session_id.clone()?;
                     let metadata = ThreadMetadataStore::try_global(cx)
                         .and_then(|store| store.read(cx).entry_by_session(&session_id).cloned());
                     Some(SerializedActiveThread {
@@ -1329,6 +1335,7 @@ impl AgentPanel {
         let new_draft_thread_id = self
             .draft_thread
             .as_ref()
+            .filter(|draft| draft.read(cx).session_load_issue() != Some(SessionLoadIssue::Missing))
             .map(|draft| draft.read(cx).thread_id);
 
         let kvp = KeyValueStore::global(cx);
@@ -1953,7 +1960,10 @@ impl AgentPanel {
 
     fn draft_has_content(&self, draft: &Entity<ConversationView>, cx: &App) -> bool {
         let cv = draft.read(cx);
-        if cv.has_pending_selections() || cv.has_saved_input() {
+        // A failed restore has no editor to inspect. Treat it as occupied so "+"
+        // cannot reuse this session or delete its metadata when changing agents.
+        if cv.has_pending_selections() || cv.has_saved_input() || cv.session_load_issue().is_some()
+        {
             return true;
         }
         if let Some(thread_view) = cv.active_thread() {
@@ -2060,6 +2070,35 @@ impl AgentPanel {
 
         self.selected_agent = action.agent.clone().into();
         self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+    }
+
+    fn start_new_session_after_load_error(
+        &mut self,
+        failed: &Entity<ConversationView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_conversation_view() != Some(failed)
+            || failed.read(cx).session_load_issue().is_none()
+            || !self.has_open_project(cx)
+        {
+            return;
+        }
+
+        // The usual "+" path can reuse a failed draft. Park any other draft with
+        // input before creating an entirely new session with the original agent.
+        if let Some(draft) = self.draft_thread.take() {
+            self._draft_editor_observation = None;
+            if &draft != failed
+                && (self.draft_has_content(&draft, cx) || draft.read(cx).is_loading())
+            {
+                let thread_id = draft.read(cx).thread_id;
+                self.insert_retained_thread(thread_id, draft, cx);
+            }
+        }
+        self.selected_agent = failed.read(cx).agent_key().clone();
+        self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
+        self.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
     }
 
     fn set_selected_agent_and_persist(&mut self, agent: Agent, cx: &mut Context<Self>) {
@@ -3189,6 +3228,8 @@ impl AgentPanel {
             self._draft_editor_observation = Some(cx.observe(&cv, |this, cv, cx| {
                 if cv.read(cx).root_thread(cx).is_some() {
                     this.observe_draft_editor(&cv, cx);
+                } else if cv.read(cx).session_load_issue() == Some(SessionLoadIssue::Missing) {
+                    this.serialize(cx);
                 }
             }));
         }
@@ -4787,6 +4828,17 @@ impl AgentPanel {
                 cx,
             )
         });
+
+        cx.subscribe_in(
+            &conversation_view,
+            window,
+            |this, view, event: &AcpServerViewEvent, window, cx| {
+                if matches!(event, AcpServerViewEvent::StartNewSession) {
+                    this.start_new_session_after_load_error(&view, window, cx);
+                }
+            },
+        )
+        .detach();
 
         cx.observe_in(
             &conversation_view,
@@ -8432,6 +8484,142 @@ mod tests {
              ConversationView is in LoadError; otherwise the bug survives a \
              restart because the KVP has been wiped"
         );
+    }
+
+    #[gpui::test]
+    async fn test_missing_session_stops_restoring_failed_draft_and_starts_fresh(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let workspace_id = WorkspaceId::from_i64(42);
+        // Registry refreshes evict unregistered custom agents. Keep this server
+        // available for both the failed restore and the explicitly requested draft.
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.workspace_id = Some(workspace_id);
+            let draft = panel.create_agent_thread_with_server(
+                Agent::Stub,
+                Some(Rc::new(StubAgentServer::new(connection.clone()))),
+                None,
+                None,
+                None,
+                None,
+                None,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
+            panel.draft_thread = Some(draft.conversation_view.clone());
+            panel.set_base_view(draft.into(), true, window, cx);
+        });
+        cx.run_until_parked();
+        let old_thread_id = active_thread_id(&panel, &cx);
+        let old_session_id = active_session_id(&panel, &cx);
+        let old_view = panel.read_with(&cx, |panel, _| {
+            panel.active_conversation_view().expect("draft").clone()
+        });
+
+        connection.set_next_load_error(anyhow!(acp_v2::Error::session_not_found(
+            old_session_id.clone()
+        )));
+        old_view.update_in(&mut cx, |view, window, cx| {
+            view.retry_connection(window, cx)
+        });
+        cx.run_until_parked();
+        refresh_agent_servers(&panel, &mut cx);
+        old_view.read_with(&cx, |view, _| {
+            assert_eq!(view.session_load_issue(), Some(SessionLoadIssue::Missing));
+            assert_eq!(view.root_session_id.as_ref(), Some(&old_session_id));
+        });
+        panel.read_with(&cx, |panel, cx| {
+            assert!(panel.draft_has_content(&old_view, cx))
+        });
+        let kvp = cx.update(|_, cx| KeyValueStore::global(cx));
+        let saved = cx
+            .background_spawn(async move { read_serialized_panel(workspace_id, &kvp) })
+            .await
+            .expect("saved agent panel");
+        assert!(saved.last_active_thread.is_none());
+        assert!(saved.new_draft_thread_id.is_none());
+
+        old_view.update(&mut cx, |_, cx| {
+            cx.emit(AcpServerViewEvent::StartNewSession)
+        });
+        cx.run_until_parked();
+        assert_ne!(active_session_id(&panel, &cx), old_session_id);
+        assert_ne!(active_thread_id(&panel, &cx), old_thread_id);
+        panel.read_with(&cx, |panel, cx| {
+            assert!(panel.active_view_is_new_draft(cx));
+            assert!(!panel.active_thread_has_messages(cx));
+            assert_eq!(&panel.selected_agent, old_view.read(cx).agent_key());
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(old_thread_id)
+                    .is_some()
+            );
+        });
+    }
+
+    fn refresh_agent_servers(panel: &Entity<AgentPanel>, cx: &mut VisualTestContext) {
+        panel.update(cx, |panel, cx| {
+            panel
+                .project
+                .read(cx)
+                .agent_server_store()
+                .clone()
+                .update(cx, |_, cx| cx.emit(project::AgentServersUpdated));
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_active_writer_keeps_original_session_for_retry(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let workspace_id = WorkspaceId::from_i64(42);
+        panel.update(&mut cx, |panel, _| panel.workspace_id = Some(workspace_id));
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        send_message(&panel, &mut cx);
+        let session_id = active_session_id(&panel, &cx);
+        let view = panel.read_with(&cx, |panel, _| {
+            panel
+                .active_conversation_view()
+                .expect("active thread")
+                .clone()
+        });
+        connection.set_next_load_error(anyhow!(
+            acp_v2::Error::new(-32600, "Invalid request")
+                .data(json!({"reason":"thread_active_writer"}))
+        ));
+        view.update_in(&mut cx, |view, window, cx| {
+            view.retry_connection(window, cx)
+        });
+        cx.run_until_parked();
+        refresh_agent_servers(&panel, &mut cx);
+        view.read_with(&cx, |view, _| {
+            assert_eq!(
+                view.session_load_issue(),
+                Some(SessionLoadIssue::ActiveWriter)
+            );
+        });
+        let kvp = cx.update(|_, cx| KeyValueStore::global(cx));
+        let saved = cx
+            .background_spawn(async move { read_serialized_panel(workspace_id, &kvp) })
+            .await
+            .expect("saved agent panel");
+        assert_eq!(
+            saved
+                .last_active_thread
+                .and_then(|thread| thread.session_id),
+            Some(session_id.0.to_string())
+        );
+
+        view.update_in(&mut cx, |view, window, cx| {
+            view.retry_connection(window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(active_session_id(&panel, &cx), session_id);
     }
 
     #[gpui::test]
