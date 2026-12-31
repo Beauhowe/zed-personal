@@ -227,6 +227,7 @@ pub struct ConversationCenter {
 impl ConversationCenter {
     pub fn new(
         workspace: WeakEntity<Workspace>,
+        backup_session: Option<String>,
         open: impl Fn(ThreadMetadata, &mut Window, &mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -264,7 +265,19 @@ impl ConversationCenter {
             backup_enabled: None,
             memory: None,
         };
-        center.history(cx);
+        if let Some(id) = backup_session {
+            center.source = Source::Backups;
+            center
+                .search
+                .update(cx, |editor, cx| editor.set_text(id, window, cx));
+            // The workspace dispatching the action is still mutably borrowed here.
+            cx.defer_in(window, |this, _, cx| {
+                this.update_backups(None, None, cx);
+                cx.notify();
+            });
+        } else {
+            center.history(cx);
+        }
         center
     }
 

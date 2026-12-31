@@ -2395,7 +2395,7 @@ pub fn load_default_keymap(cx: &mut App) {
             KeyBinding::new("ctrl-alt-u", browser::NewTab, Some("Workspace")),
             KeyBinding::new(
                 "ctrl-alt-m",
-                agent_ui::OpenConversationCenter,
+                agent_ui::OpenConversationCenter::default(),
                 Some("Workspace"),
             ),
             KeyBinding::new("ctrl-l", browser::FocusAddress, Some("Browser")),

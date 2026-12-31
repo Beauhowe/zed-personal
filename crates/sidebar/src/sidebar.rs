@@ -7860,7 +7860,7 @@ impl Sidebar {
 
     pub fn open_conversation_center(
         workspace: &mut Workspace,
-        _: &agent_ui::OpenConversationCenter,
+        action: &agent_ui::OpenConversationCenter,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
@@ -7876,10 +7876,12 @@ impl Sidebar {
                     .ok()
             })
             .map(|sidebar| sidebar.downgrade());
+        let backup_session = action.backup_session.clone();
         let handle = cx.weak_entity();
         workspace.toggle_modal(window, cx, move |window, cx| {
             agent_ui::ConversationCenter::new(
                 handle,
+                backup_session,
                 move |thread, window, cx| {
                     if let Some(sidebar) = sidebar.as_ref().and_then(WeakEntity::upgrade) {
                         sidebar.update(cx, |sidebar, cx| {
@@ -8104,7 +8106,7 @@ impl Sidebar {
                         workspace.update(cx, |workspace, cx| {
                             Self::open_conversation_center(
                                 workspace,
-                                &agent_ui::OpenConversationCenter,
+                                &agent_ui::OpenConversationCenter::default(),
                                 window,
                                 cx,
                             );

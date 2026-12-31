@@ -400,8 +400,6 @@ actions!(
         ScrollOutputToNextMessage,
         /// Toggles in-thread search over the current agent thread's contents.
         ToggleSearch,
-        /// Browse local Codex history and imported conversations.
-        OpenConversationCenter,
         /// Import agent threads from other Zed release channels (e.g. Preview, Nightly).
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.
@@ -418,6 +416,14 @@ actions!(
         ShowAllSidebarThreadMetadata,
     ]
 );
+
+/// Browse conversation history, or look up the local backup of a failed session.
+#[derive(PartialEq, Clone, Default, Deserialize, JsonSchema, Action)]
+#[action(namespace = agent)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenConversationCenter {
+    pub backup_session: Option<String>,
+}
 
 /// Action to authorize a tool call with a specific permission option.
 /// This is used by the permission granularity dropdown to authorize tool calls.

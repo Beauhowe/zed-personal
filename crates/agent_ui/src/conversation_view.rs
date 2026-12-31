@@ -3587,12 +3587,32 @@ impl ConversationView {
                                 Button::new("open-conversation-center", "会话中心").on_click(
                                     |_, window, cx| {
                                         window.dispatch_action(
-                                            Box::new(crate::OpenConversationCenter),
+                                            Box::new(crate::OpenConversationCenter::default()),
                                             cx,
                                         );
                                     },
                                 ),
-                            ),
+                            )
+                            .when(backup::can_capture(self.agent_key()), |row| {
+                                row.when_some(self.root_session_id.clone(), |row, session_id| {
+                                    row.child(
+                                        Button::new("lookup-conversation-backup", "查找备份")
+                                            .tooltip(Tooltip::text(
+                                                "按原会话 ID 查找本地备份，不向代理发起请求。",
+                                            ))
+                                            .on_click(move |_, window, cx| {
+                                                window.dispatch_action(
+                                                    Box::new(crate::OpenConversationCenter {
+                                                        backup_session: Some(
+                                                            session_id.0.to_string(),
+                                                        ),
+                                                    }),
+                                                    cx,
+                                                );
+                                            }),
+                                    )
+                                })
+                            }),
                     )
                     .child(
                         div()
