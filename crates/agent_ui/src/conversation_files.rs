@@ -169,7 +169,7 @@ fn checked_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn record_path(root: &Path, id: &str) -> Result<PathBuf> {
+pub(crate) fn record_path(root: &Path, id: &str) -> Result<PathBuf> {
     ensure!(
         id.len() == 64
             && id

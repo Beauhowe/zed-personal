@@ -11,6 +11,7 @@ use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 
 const MAX_NOTES: usize = 64 * 1024;
+const MAX_MARKS: u64 = 4 * 1024 * 1024;
 const MAX_HEADER: u64 = 64 * 1024;
 const MAX_BODY: u64 = 64 * 1024 * 1024;
 
@@ -91,14 +92,15 @@ fn notes_path(root: &Path, project: &[PathBuf]) -> Result<PathBuf> {
     Ok(root.join(format!("{id}.notes")))
 }
 
+fn valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn file_path(root: &Path, id: &str) -> Result<PathBuf> {
-    ensure!(
-        id.len() == 64
-            && id
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
-        "无效的会话备份标识。"
-    );
+    ensure!(valid_id(id), "无效的会话备份标识。");
     Ok(root.join(format!("{id}.backup")))
 }
 
@@ -402,9 +404,241 @@ pub(crate) fn save_notes(
     replace(root, &path, &[notes.as_bytes()])
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Mark {
+    pub favorite: bool,
+    pub category: String,
+}
+
+pub(crate) type Marks = collections::HashMap<String, Mark>;
+
+fn valid_mark_key(key: &str) -> bool {
+    key.strip_prefix("backup:")
+        .or_else(|| key.strip_prefix("file:"))
+        .is_some_and(valid_id)
+}
+
+fn valid_category(category: &str) -> bool {
+    category.chars().count() <= 24 && !category.chars().any(char::is_control)
+}
+
+pub(crate) fn load_marks(root: &Path) -> Result<Marks> {
+    if !directory_exists(root)? {
+        return Ok(Marks::default());
+    }
+    let Some(file) = open_private(&root.join("marks.json"))? else {
+        return Ok(Marks::default());
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_MARKS + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_MARKS,
+        "收藏和分类文件超过 4 MiB。"
+    );
+    let marks: Marks = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow!("收藏和分类文件损坏，已保留原文件。"))?;
+    ensure!(
+        marks.iter().all(|(key, mark)| {
+            valid_mark_key(key)
+                && (mark.favorite || !mark.category.is_empty())
+                && mark.category.trim() == mark.category
+                && valid_category(&mark.category)
+        }),
+        "收藏和分类文件包含无效记录，已保留原文件。"
+    );
+    Ok(marks)
+}
+
+pub(crate) fn save_mark(
+    root: &Path,
+    files: &Path,
+    key: &str,
+    expected: &Mark,
+    next: &Mark,
+) -> Result<Marks> {
+    ensure!(valid_mark_key(key), "无效的对话标识。");
+    let next = Mark {
+        favorite: next.favorite,
+        category: next.category.trim().to_string(),
+    };
+    ensure!(
+        valid_category(&next.category),
+        "分类最多 24 个字符，不能包含控制字符。"
+    );
+    let _lock = writer(root)?;
+    // Another window may have removed this copy while the category editor was open.
+    let path = if let Some(id) = key.strip_prefix("backup:") {
+        file_path(root, id)?
+    } else {
+        crate::conversation_files::record_path(
+            files,
+            key.strip_prefix("file:").context("无效的副本标识。")?,
+        )?
+    };
+    ensure!(
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()),
+        "副本已移除或无法读取，请刷新后重试。"
+    );
+    let mut marks = load_marks(root)?;
+    let empty = Mark::default();
+    let current = marks.get(key).unwrap_or(&empty);
+    ensure!(
+        current == expected,
+        "其他窗口已修改这条对话的收藏或分类，请刷新后重试。"
+    );
+    if current == &next {
+        return Ok(marks);
+    }
+    if next == empty {
+        marks.remove(key);
+    } else {
+        marks.insert(key.to_owned(), next);
+    }
+    write_marks(root, &marks)?;
+    Ok(marks)
+}
+
+fn write_marks(root: &Path, marks: &Marks) -> Result<()> {
+    let bytes = serde_json::to_vec(marks)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_MARKS,
+        "收藏和分类文件超过 4 MiB。"
+    );
+    replace(root, &root.join("marks.json"), &[&bytes])
+}
+
+pub(crate) fn clear_mark(root: &Path, key: &str) -> Result<()> {
+    if directory_exists(root)? {
+        let _lock = writer(root)?;
+        let mut marks = load_marks(root)?;
+        if marks.remove(key).is_some() {
+            write_marks(root, &marks)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_survive_reload_and_keep_sources_separate() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = &temp.path().join("private");
+        let id = digest(b"example");
+        let file = format!("file:{id}");
+        let backup = format!("backup:{id}");
+        assert!(load_marks(root)?.is_empty());
+        clear_mark(root, &file)?;
+        assert!(!root.exists());
+        set_enabled(root, true)?;
+        replace(root, &file_path(root, &id)?, &[b"backup"])?;
+        let file_copy = root.join(format!("{id}.chat"));
+        replace(root, &file_copy, &[b"file"])?;
+        let empty = Mark::default();
+        let favorite = Mark {
+            favorite: true,
+            category: String::new(),
+        };
+        let category = Mark {
+            favorite: false,
+            category: "论文".repeat(12),
+        };
+        save_mark(root, root, &file, &empty, &favorite)?;
+        let mut padded = category.clone();
+        padded.category = format!("  {}  ", padded.category);
+        let saved = save_mark(root, root, &backup, &empty, &padded)?;
+        assert_eq!(saved.get(&file), Some(&favorite));
+        assert_eq!(saved.get(&backup), Some(&category));
+        assert_eq!(load_marks(root)?, saved);
+        assert!(save_mark(root, root, &file, &empty, &category).is_err());
+        assert_eq!(load_marks(root)?, saved);
+        let remaining = save_mark(root, root, &file, &favorite, &empty)?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining.get(&backup), Some(&category));
+        fs::remove_file(file_copy)?;
+        assert!(save_mark(root, root, &file, &empty, &favorite).is_err());
+        clear_mark(root, &backup)?;
+        clear_mark(root, &backup)?;
+        assert!(load_marks(root)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_marks_or_damaged_storage_do_not_overwrite_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = &temp.path().join("private");
+        let file = format!("file:{}", digest(b"example"));
+        let empty = Mark::default();
+        let category = Mark {
+            favorite: true,
+            category: "文献".into(),
+        };
+        for key in ["file:../../example", "backup:xyz", "unknown"] {
+            assert!(save_mark(root, root, key, &empty, &category).is_err());
+        }
+        for invalid in ["字".repeat(25), "文\n献".to_string()] {
+            let next = Mark {
+                favorite: true,
+                category: invalid,
+            };
+            assert!(save_mark(root, root, &file, &empty, &next).is_err());
+        }
+        assert!(!root.exists());
+        set_enabled(root, true)?;
+        replace(
+            root,
+            &root.join(format!("{}.chat", digest(b"example"))),
+            &[b"file"],
+        )?;
+        save_mark(root, root, &file, &empty, &category)?;
+        let path = root.join("marks.json");
+        for corrupted in [
+            r#"{"sensitive":{"category":"text","favorite":true}}"#,
+            "sensitive",
+        ] {
+            fs::write(&path, corrupted)?;
+            let error = load_marks(root).expect_err("应提示收藏文件已损坏");
+            assert!(!error.to_string().contains("sensitive"));
+            assert!(save_mark(root, root, &file, &category, &empty).is_err());
+            assert!(clear_mark(root, &file).is_err());
+            assert_eq!(fs::read_to_string(&path)?, corrupted);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_edits_to_one_mark_do_not_silently_overwrite() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = &temp.path().join("private");
+        save(root, &snapshot(temp.path(), "示例"))?;
+        let key = &format!("backup:{}", list(root)?.pop().context("缺少备份")?.id);
+        let winners = std::thread::scope(|scope| -> Result<Vec<_>> {
+            let mut tasks = Vec::new();
+            for category in ["论文", "实验", "会议"] {
+                tasks.push(scope.spawn(move || {
+                    let mark = Mark {
+                        favorite: false,
+                        category: category.into(),
+                    };
+                    save_mark(root, root, key, &Mark::default(), &mark)
+                }));
+            }
+            let mut winners = Vec::new();
+            for task in tasks {
+                match task.join().map_err(|_| anyhow!("写入线程意外退出"))? {
+                    Ok(marks) => winners.push(marks),
+                    Err(error) => assert!(error.to_string().contains("其他窗口")),
+                }
+            }
+            Ok(winners)
+        })?;
+        assert_eq!(winners.len(), 1);
+        assert_eq!(winners.first(), Some(&load_marks(root)?));
+        Ok(())
+    }
 
     fn snapshot(folder: &Path, answer: &str) -> Snapshot {
         Snapshot {
@@ -607,6 +841,12 @@ mod tests {
         save(root, &input)?;
         save_notes(root, &input.project, "", "内容")?;
         set_enabled(root, true)?;
+        let key = format!("backup:{}", list(root)?.pop().context("缺少备份")?.id);
+        let favorite = Mark {
+            favorite: true,
+            category: String::new(),
+        };
+        save_mark(root, root, &key, &Mark::default(), &favorite)?;
         assert_eq!(fs::metadata(root)?.permissions().mode() & 0o777, 0o700);
         for entry in fs::read_dir(root)? {
             assert_eq!(entry?.metadata()?.permissions().mode() & 0o777, 0o600);
@@ -626,6 +866,11 @@ mod tests {
         fs::remove_file(&notes)?;
         symlink(root.join("enabled"), &notes)?;
         assert!(save_notes(root, &input.project, "1", "0").is_err());
+        let marks_path = root.join("marks.json");
+        fs::remove_file(&marks_path)?;
+        symlink(root.join("enabled"), &marks_path)?;
+        assert!(load_marks(root).is_err());
+        assert!(clear_mark(root, &key).is_err());
         assert!(is_enabled(root)?);
         fs::remove_file(root.join(".lock"))?;
         symlink(root.join("enabled"), root.join(".lock"))?;
