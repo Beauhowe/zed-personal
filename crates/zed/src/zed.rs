@@ -1,4 +1,6 @@
 mod app_menus;
+#[cfg(target_os = "linux")]
+mod browser;
 pub mod edit_prediction_registry;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_only_instance;
@@ -914,6 +916,9 @@ fn register_actions(
     _: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    #[cfg(target_os = "linux")]
+    workspace.register_action(browser::open);
+
     workspace
         .register_action(|_, _: &OpenDocs, _, cx| cx.open_url(DOCS_URL))
         .register_action(|_, _: &OpenStatusPage, _, cx| cx.open_url(STATUS_URL))
@@ -2381,6 +2386,18 @@ pub fn load_default_keymap(cx: &mut App) {
         KeymapFile::load_asset(DEFAULT_KEYMAP_PATH, Some(KeybindSource::Default), cx).unwrap(),
         cx,
     ));
+
+    // The Linux keymap asset is also used on platforms without the WebKit helper.
+    #[cfg(target_os = "linux")]
+    cx.bind_keys(
+        [
+            KeyBinding::new("ctrl-alt-u", browser::NewTab, Some("Workspace")),
+            KeyBinding::new("ctrl-l", browser::FocusAddress, Some("Browser")),
+            KeyBinding::new("ctrl-t", browser::NewTab, Some("Browser")),
+        ]
+        .into_iter()
+        .map(|binding| binding.with_meta(KeybindSource::Default.meta())),
+    );
 
     if let Some(asset_path) = base_keymap.asset_path() {
         cx.bind_keys(filter_disabled_ai_bindings(
