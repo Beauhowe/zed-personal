@@ -1,20 +1,25 @@
-"""A sandboxed WebKitGTK child window, one process per Zed browser item."""
+"""Sandboxed WebKitGTK views sharing the personal browser profile."""
 
 import ctypes
+from datetime import datetime
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+import stat
 import sys
-from urllib.parse import quote_plus, unquote, urlsplit
+import time
+from urllib.parse import parse_qsl, quote_plus, unquote, urlsplit
 
 
-def send(event, **fields):
-    print(json.dumps(dict(event=event, **fields)), file=output)
+def send(tab, event, **fields):
+    print(json.dumps(dict(tab=tab, event=event, **fields)), file=output)
 
 
 def fatal(error):
-    send("error", message=str(error))
+    send(0, "error", message=str(error))
     if Gtk.main_level():
         Gtk.main_quit()
 
@@ -24,15 +29,21 @@ START = """<!doctype html><meta charset="utf-8"><title>新标签页</title>
 body { margin:0; min-height:100vh; display:grid; place-content:center;
  font:14px system-ui,sans-serif; color:#abb4c4; background:#20242c;
  background-image:radial-gradient(ellipse at 50% 35%, #2b3545, transparent 65%) }
-main { margin:20px; max-width:460px; line-height:1.9 }
+main { margin:24px; max-width:540px; line-height:1.9 }
 h1 { margin:6px 0; font-size:25px; font-weight:550; color:#e5eaf2 }
 small { color:#8cb5ef; font:600 12px system-ui,sans-serif; letter-spacing:3px }
+section { display:grid; grid-template-columns:auto 1fr; gap:10px 16px; align-items:center;
+ border-top:1px solid #485367; padding-top:18px; margin-top:20px }
 kbd { background:#363f4d; border:1px solid #495565; border-radius:5px;
- padding:3px 6px; font:12px system-ui,sans-serif; color:#dde4ef }
-</style><main><small>ZED &nbsp; / &nbsp; WEB</small><h1>浏览网页与论文</h1>
-在地址栏输入网址、搜索词或本地 PDF 的绝对路径。<p>
-<kbd>Ctrl L</kbd> 地址栏　 <kbd>Ctrl F</kbd> 页内查找　 <kbd>F6</kbd> 返回编辑器
-</p></main>"""
+ padding:4px 8px; font:12px system-ui,sans-serif; color:#dde4ef; justify-self:start }
+</style><main><small>ZED PERSONAL &nbsp; / &nbsp; WEB</small><h1>浏览网页与论文</h1>
+按 Ctrl+L 输入网址、搜索词或本地 PDF 的绝对路径。
+<section><kbd>Ctrl D</kbd>收藏当前网页
+<kbd>Ctrl Shift O</kbd>打开书签
+<kbd>Ctrl H</kbd>查看历史与管理网站数据
+<kbd>Ctrl S</kbd>下载当前网址的原始文件
+<kbd>Ctrl Shift A</kbd>将网页选文放入 Codex 草稿
+<kbd>F6</kbd>返回编辑器</section></main>"""
 
 STYLE = b"""
 window { background:#20242c; color:#cdd5df; }
@@ -48,6 +59,12 @@ entry { min-height:27px; padding:0 9px; margin:0 4px; font-size:13px;
 entry:focus { border-color:#698dc5; }
 entry selection { background:#35537c; color:white; }
 label { color:#cfd6e1; padding:4px; }
+box.library { padding:12px; }
+box.library button { padding:2px 6px; }
+label.heading { font-weight:600; color:#98c6ff; }
+label.detail { color:#9daec4; font-size:12px; }
+button.confirm { color:#ffba94; background:#493a39; }
+button.ask { color:#a6caff; font-weight:bold; }
 """
 
 
@@ -89,8 +106,271 @@ def address_url(value):
     return "https://duckduckgo.com/?q=" + quote_plus(value)
 
 
+
+HISTORY_LIMIT = 2000
+PAGE_SIZE = 40
+
+
+def profile_path(parent):
+    parent = Path(parent)
+    if not parent.is_absolute() or parent.name != "zed-personal":
+        return None
+    root = parent / "browser"
+    for directory in (root, root / "data", root / "cache"):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077):
+            raise ValueError("浏览器目录必须为当前用户独享的本地目录。")
+    for path in root.iterdir():
+        info = path.lstat()
+        if (info.st_uid != os.getuid() or not (stat.S_ISDIR(info.st_mode) or
+                stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+            raise ValueError("浏览器数据目录含有不安全的链接或文件。")
+    return root
+
+
+def history_url(url):
+    if not web_url(url) or len(url) > 8192:
+        return None
+    parts = urlsplit(url)
+    sensitive = {"code", "token", "access_token", "refresh_token", "id_token",
+                 "authorization", "password", "session", "session_id", "api_key",
+                 "key", "signature", "x-amz-signature"}
+    if any(key.casefold() in sensitive for key, _ in parse_qsl(parts.query)):
+        return None
+    return parts._replace(fragment="").geturl()
+
+
+class Library:
+    def __init__(self, root):
+        self.db = sqlite3.connect(root / "library.sqlite3" if root else ":memory:", timeout=0.2)
+        self.db.execute("PRAGMA secure_delete = ON")
+        self.db.execute("PRAGMA trusted_schema = OFF")
+        self.db.create_function("fold", 1, str.casefold)
+        for table in ("history", "bookmarks"):
+            self.db.execute(f"CREATE TABLE IF NOT EXISTS {table} "
+                            "(url TEXT PRIMARY KEY, title TEXT NOT NULL, updated INTEGER NOT NULL)")
+            self.db.execute(f"CREATE INDEX IF NOT EXISTS {table}_time ON {table}(updated DESC)")
+
+    def bookmarked(self, url):
+        return bool(self.db.execute("SELECT 1 FROM bookmarks WHERE url = ?", (url,)).fetchone())
+
+    def toggle(self, url, title):
+        if not web_url(url) or len(url) > 8192:
+            raise ValueError("仅可收藏有效的 HTTP 或 HTTPS 网页。")
+        with self.db:
+            if self.bookmarked(url):
+                self.db.execute("DELETE FROM bookmarks WHERE url = ?", (url,))
+                return False
+            self.db.execute("INSERT INTO bookmarks VALUES (?, ?, ?)", (url, title[:240], time.time_ns()))
+            return True
+
+    def visit(self, url, title):
+        url = history_url(url)
+        if url:
+            updated = time.time_ns()
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO history VALUES (?, ?, ?)",
+                                (url, title[:240], updated))
+                self.db.execute("DELETE FROM history WHERE url IN "
+                                "(SELECT url FROM history ORDER BY updated DESC LIMIT -1 OFFSET ?)",
+                                (HISTORY_LIMIT,))
+            return url, updated
+        return None
+
+    def update_title(self, visit, title):
+        # WebKit may send notify::title after FINISHED. Never resurrect a
+        # deleted visit or replace a newer title from a second tab.
+        with self.db:
+            return self.db.execute("UPDATE history SET title=? WHERE url=? AND updated=?",
+                                   (title[:240], *visit)).rowcount > 0
+
+    def rows(self, history, query, offset):
+        table = "history" if history else "bookmarks"
+        query = query.strip().casefold()
+        return self.db.execute(
+            f"SELECT url, title, updated FROM {table} "
+            "WHERE instr(fold(title), ?) OR instr(fold(url), ?) "
+            "ORDER BY updated DESC LIMIT ? OFFSET ?",
+            (query, query, PAGE_SIZE + 1, offset)
+        ).fetchall()
+
+    def remove(self, history, url):
+        table = "history" if history else "bookmarks"
+        with self.db:
+            self.db.execute(f"DELETE FROM {table} WHERE url = ?", (url,))
+
+    def clear_history(self):
+        with self.db:
+            self.db.execute("DELETE FROM history")
+
+
+class LibraryView:
+    def __init__(self, browser, layout):
+        self.browser = browser
+        self.library = browser.host.library
+        self.history = False
+        self.offset = 0
+        self.pending = None
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.box.get_style_context().add_class("library")
+        top = Gtk.Box(spacing=6)
+        self.box.add(top)
+        self.heading = Gtk.Label()
+        self.heading.get_style_context().add_class("heading")
+        top.add(self.heading)
+        self.filter = Gtk.Entry(placeholder_text="按标题或网址搜索", width_chars=6)
+        self.filter.connect("changed", lambda _: self.render(0))
+        self.filter.connect("activate", self.open_first)
+        top.pack_start(self.filter, True, True, 0)
+        browser.button(top, "window-close", "返回网页  Esc", self.hide)
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.scroll.add(self.list)
+        self.box.pack_start(self.scroll, True, True, 0)
+        controls = Gtk.Box(spacing=4)
+        self.box.add(controls)
+        self.prev = browser.button(controls, "go-previous", "上一页", lambda: self.render(self.offset - PAGE_SIZE))
+        self.number = Gtk.Label()
+        controls.add(self.number)
+        self.next = browser.button(controls, "go-next", "下一页", lambda: self.render(self.offset + PAGE_SIZE))
+        controls.pack_start(Gtk.Box(), True, True, 0)
+        self.clear = Gtk.Button(label="清空历史")
+        self.clear.connect("clicked", self.confirm, "history")
+        self.clear.set_tooltip_text("删除所有浏览历史，保留书签和登录状态")
+        controls.add(self.clear)
+        self.sites = Gtk.Button(label="清除网站数据")
+        self.sites.set_tooltip_text("清除所有网站的 Cookie、缓存和存储，可能退出登录")
+        self.sites.connect("clicked", self.confirm, "sites")
+        controls.add(self.sites)
+        layout.pack_start(self.box, True, True, 0)
+        self.box.show_all()
+        self.box.set_no_show_all(True)
+        self.box.hide()
+
+    def reset_confirmation(self):
+        self.pending = None
+        for button, label in [(self.clear, "清空历史"), (self.sites, "清除网站数据")]:
+            button.set_label(label)
+            button.get_style_context().remove_class("confirm")
+
+    def confirm(self, button, kind):
+        if self.pending != kind:
+            self.reset_confirmation()
+            self.pending = kind
+            button.set_label("确认清空全部历史" if kind == "history" else "确认清除并退出登录")
+            button.get_style_context().add_class("confirm")
+            return
+        self.reset_confirmation()
+        if kind == "history":
+            try:
+                self.library.clear_history()
+                self.browser.host.refresh_libraries()
+            except sqlite3.Error:
+                self.browser.message("清空浏览历史失败。")
+        else:
+            self.sites.set_sensitive(False)
+            manager = self.browser.host.context.get_website_data_manager()
+            manager.clear(WebKit2.WebsiteDataTypes.ALL, 0, None, self.cleared)
+
+    def cleared(self, manager, result):
+        try:
+            manager.clear_finish(result)
+            self.browser.message("已清除网站数据。仍打开的页面可能会重新写入数据。")
+        except GLib.Error:
+            self.browser.message("无法清除网站数据。")
+        if not self.browser.closed:
+            self.sites.set_sensitive(True)
+
+    def show(self, history):
+        if self.box.get_visible() and self.history == history:
+            self.hide()
+            return
+        self.browser.hide_find()
+        self.history = history
+        self.heading.set_text("浏览历史" if history else "我的书签")
+        self.clear.set_visible(history)
+        self.sites.set_visible(history)
+        self.browser.view.hide()
+        self.box.show()
+        self.filter.set_text("")
+        self.render(0)
+        self.filter.grab_focus()
+
+    def hide(self):
+        self.reset_confirmation()
+        self.box.hide()
+        self.browser.view.show()
+        self.browser.view.grab_focus()
+
+    def remove(self, _, url):
+        try:
+            self.library.remove(self.history, url)
+            self.browser.host.refresh_libraries()
+        except sqlite3.Error:
+            self.browser.message("记录移除失败。")
+
+    def open_first(self, *_):
+        if self.first:
+            self.open_page(None, self.first)
+
+    def open_page(self, _, url):
+        if web_url(url):
+            self.hide()
+            self.browser.navigate(url)
+
+    def render(self, offset):
+        self.reset_confirmation()
+        self.first = None
+        self.offset = max(0, offset)
+        for child in self.list.get_children():
+            child.destroy()
+        try:
+            rows = self.library.rows(self.history, self.filter.get_text(), self.offset)
+        except sqlite3.Error:
+            self.browser.message("无法读取书签或历史。")
+            rows = []
+        if not rows and self.offset:
+            self.render(self.offset - PAGE_SIZE)
+            return
+        self.prev.set_sensitive(self.offset > 0)
+        self.next.set_sensitive(len(rows) > PAGE_SIZE)
+        self.number.set_text(f"第 {self.offset // PAGE_SIZE + 1} 页")
+        for url, title, updated in rows[:PAGE_SIZE]:
+            if not web_url(url):
+                continue
+            if self.first is None:
+                self.first = url
+            row = Gtk.Box(spacing=8)
+            link = Gtk.Button()
+            labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            date = datetime.fromtimestamp(updated / 1e9).strftime("%m-%d %H:%M")
+            labels.add(Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END))
+            detail = Gtk.Label(label=f"{date}    {url}", xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
+            detail.get_style_context().add_class("detail")
+            labels.add(detail)
+            link.add(labels)
+            if len(url) > 56:
+                link.set_tooltip_text(url)
+            link.connect("clicked", self.open_page, url)
+            row.pack_start(link, True, True, 0)
+            remove = Gtk.Button.new_from_icon_name("user-trash-symbolic", Gtk.IconSize.MENU)
+            remove.set_tooltip_text("删除这条历史" if self.history else "移除书签")
+            remove.connect("clicked", self.remove, url)
+            row.add(remove)
+            self.list.add(row)
+        if self.first is None:
+            hint = "暂无浏览历史" if self.history else "按 Ctrl+D 收藏当前网页"
+            self.list.add(Gtk.Label(label="没有匹配的记录" if self.filter.get_text() else hint, margin=24))
+        self.list.show_all()
+        self.scroll.get_vadjustment().set_value(0)
+
+
 class ChildWindow:
-    def __init__(self, window):
+    def __init__(self, window, emit):
+        self.send = emit
         self.window = window
         window.set_decorated(False)
         window.set_focus_on_map(False)
@@ -152,26 +432,26 @@ class ChildWindow:
 
     def clicked(self, *_):
         self.focus_x11(True)
-        send("focus")
+        self.send("focus")
 
 
 class Browser:
-    def __init__(self):
+    def __init__(self, host, tab):
+        self.host = host
+        self.closed = False
+        self.navigation = 0
+        self.loaded = False
+        self.visit = None
+        self.send = lambda event, **fields: send(tab, event, **fields)
         self.window = Gtk.Window(title="Zed WebKit")
-        self.child = ChildWindow(self.window)
+        self.child = ChildWindow(self.window, self.send)
         self.window.connect("key-press-event", self.key)
-        self.window.connect("destroy", lambda *_: Gtk.main_quit())
-        self.buffer = bytearray()
+        self.window.connect("delete-event", lambda *_: self.send("close") or True)
         self.pdf_uri = None
         self.notice_timer = None
         self.editing = False
         self.last_title = None
-        context = WebKit2.WebContext.new_ephemeral()
-        context.set_sandbox_enabled(True)
-        if not context.get_sandbox_enabled():
-            raise RuntimeError("无法启用 WebKit 沙箱。")
-        context.connect("download-started", self.cancel_download)
-        self.view = WebKit2.WebView.new_with_context(context)
+        self.view = WebKit2.WebView.new_with_context(host.context)
         settings = self.view.get_settings()
         settings.set_allow_file_access_from_file_urls(False)
         settings.set_allow_universal_access_from_file_urls(False)
@@ -183,18 +463,12 @@ class Browser:
         self.view.connect("decide-policy", self.policy)
         self.view.connect("create", self.new_window)
         self.view.connect("load-failed", self.failed)
-        self.view.connect("web-process-terminated", lambda _, reason: fatal(f"WebKit 进程终止。{reason.value_nick}"))
+        self.view.connect("web-process-terminated", lambda _, reason: self.send("error", message=f"WebKit 进程终止。{reason.value_nick}"))
         self.view.connect("notify::title", self.title)
         self.view.connect("notify::uri", self.uri)
         self.view.connect("load-changed", self.loading)
         self.find = self.view.get_find_controller()
 
-        provider = Gtk.CssProvider()
-        provider.load_from_data(STYLE)
-        Gtk.StyleContext.add_provider_for_screen(
-            self.window.get_screen(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
-        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.window.add(layout)
         toolbar = Gtk.Box(spacing=2)
@@ -208,8 +482,18 @@ class Browser:
         self.address.connect("changed", self.edited)
         self.address.connect("focus-out-event", self.restore_address)
         toolbar.pack_start(self.address, True, True, 0)
+        self.star = self.button(toolbar, "non-starred", "收藏网页  Ctrl+D", self.bookmark)
+        self.button(toolbar, "user-bookmarks", "我的书签  Ctrl+Shift+O", lambda: self.library.show(False))
+        self.button(toolbar, "document-open-recent", "历史和网站数据  Ctrl+H", lambda: self.library.show(True))
+        self.button(toolbar, "folder-download", "下载当前网址的原始文件  Ctrl+S", self.download_page)
+        ask = Gtk.Button(label="AI")
+        ask.get_style_context().add_class("ask")
+        ask.set_tooltip_text("将选文放入 Codex 草稿  Ctrl+Shift+A")
+        ask.set_focus_on_click(False)
+        ask.connect("clicked", lambda _: self.ask())
+        toolbar.add(ask)
         self.button(toolbar, "edit-find", "页内查找  Ctrl+F", self.show_find)
-        self.button(toolbar, "tab-new", "新标签页  Ctrl+T", lambda: send("new", url=""))
+        self.button(toolbar, "tab-new", "新标签页  Ctrl+T", lambda: self.send("new", url=""))
         self.findbar = Gtk.Box(spacing=2)
         self.findbar.get_style_context().add_class("toolbar")
         self.search = Gtk.Entry(placeholder_text="在此页查找")
@@ -224,12 +508,16 @@ class Browser:
         self.button(self.findbar, "go-down", "下一处", self.find.search_next)
         self.button(self.findbar, "window-close", "退出查找  Esc", self.hide_find)
         layout.add(self.findbar)
-        self.notice = Gtk.Label()
+        self.notice = Gtk.Label(ellipsize=Pango.EllipsizeMode.END)
         layout.add(self.notice)
+        self.downloads = Downloads(self, layout)
+        self.library = LibraryView(self, layout)
         layout.pack_start(self.view, True, True, 0)
         layout.show_all()
         self.findbar.hide()
         self.notice.hide()
+        if not host.root:
+            self.message("当前为临时浏览。通过 zed-personal 启动可保留登录、书签与历史。")
         self.view.load_html(START, None)
 
     def button(self, box, icon, tooltip, callback):
@@ -241,9 +529,12 @@ class Browser:
         return button
 
     def message(self, text):
+        if self.closed:
+            return
         if self.notice_timer:
             GLib.source_remove(self.notice_timer)
         self.notice.set_text(text)
+        self.notice.set_tooltip_text(text)
         self.notice.show()
 
         def clear():
@@ -252,14 +543,89 @@ class Browser:
 
         self.notice_timer = GLib.timeout_add_seconds(4, clear)
 
-    def cancel_download(self, _, download):
-        download.cancel()
-        self.message("此浏览器不保存下载文件。")
+    def download_page(self):
+        url = self.view.get_uri()
+        if self.library.box.get_visible() or not web_url(url):
+            self.message("请先打开要下载的 HTTP 或 HTTPS 网址。")
+        elif self.downloads.active:
+            self.message("请先完成或取消当前下载。")
+        elif self.view.is_loading():
+            self.message("请等待网页加载完成。")
+        else:
+            self.view.download_uri(url)
+
+    def update_star(self):
+        url = self.view.get_uri() or ""
+        try:
+            active = self.host.library.bookmarked(url)
+        except sqlite3.Error:
+            self.message("无法读取书签。")
+            return
+        self.star.get_image().set_from_icon_name(
+            "starred-symbolic" if active else "non-starred-symbolic", Gtk.IconSize.MENU
+        )
+        self.star.set_sensitive(web_url(url))
+        self.star.set_tooltip_text(("取消收藏" if active else "收藏网页") + "  Ctrl+D")
+
+    def bookmark(self):
+        try:
+            added = self.host.library.toggle(self.view.get_uri(), self.page_title())
+            self.host.refresh_libraries()
+            self.message("已添加到书签。" if added else "已移除书签。")
+        except ValueError as error:
+            self.message(str(error))
+        except sqlite3.Error:
+            self.message("无法保存书签。")
+
+    def ask(self):
+        url = self.view.get_uri()
+        if self.library.box.get_visible() or not web_url(url):
+            self.message("请在 HTTP 或 HTTPS 网页中选中文字。")
+            return
+        if not hasattr(self.view, "evaluate_javascript"):
+            self.message("网页选文需要 WebKitGTK 2.40 或更新版本。")
+            return
+        # An isolated world prevents page scripts from replacing getSelection.
+        script = """(() => {
+            const node = document.activeElement;
+            if (node && (node.isContentEditable || node.matches("input, textarea, iframe"))) return "";
+            return Array.from(window.getSelection().toString().slice(0, 24002)).slice(0, 12001).join("");
+        })()"""
+        self.view.evaluate_javascript(script, -1, "zed-selection", None, None,
+                                      self.selected, (url, self.navigation))
+
+    def selected(self, view, result, page):
+        if self.closed or (view.get_uri(), self.navigation) != page or not self.window.get_visible():
+            return
+        try:
+            text = view.evaluate_javascript_finish(result).to_string()
+        except GLib.Error:
+            self.message("无法读取选文。")
+            return
+        if not text.strip():
+            self.message("请先选中网页正文。表单和嵌入框中的选文不可用。")
+        elif len(text) > 12000:
+            self.message("选文超过 12,000 个字符，请缩小选择范围。")
+        else:
+            source = urlsplit(page[0])._replace(query="", fragment="").geturl()
+            if len(source) > 8192:
+                self.message("来源网址过长。")
+                return
+            self.send("ask", text=text.strip(), source=source)
+
+    def close(self):
+        self.closed = True
+        self.downloads.close()
+        if self.notice_timer:
+            GLib.source_remove(self.notice_timer)
+            self.notice_timer = None
+        self.view.stop_loading()
+        self.window.destroy()
 
     def new_window(self, _, action):
         url = action.get_request().get_uri()
         if action.is_user_gesture() and web_url(url):
-            send("new", url=url)
+            self.send("new", url=url)
         return None
 
     def policy(self, view, decision, kind):
@@ -276,6 +642,8 @@ class Browser:
                 decision.ignore()
                 return True
         if kind == WebKit2.PolicyDecisionType.RESPONSE:
+            if self.downloads.response(decision):
+                return True
             response = decision.get_response()
             url = response.get_uri()
             if (not decision.is_mime_type_supported()
@@ -285,13 +653,22 @@ class Browser:
                 return True
         return False
 
-    def title(self, *_):
+    def page_title(self):
         parts = urlsplit(self.view.get_uri() or "")
         fallback = Path(unquote(parts.path)).name if parts.scheme == "file" else parts.hostname
-        title = " ".join((self.view.get_title() or fallback or "新标签页").split())[:160]
+        return " ".join((self.view.get_title() or fallback or "新标签页").split())[:160]
+
+    def title(self, *_):
+        title = self.page_title()
         if title != self.last_title:
             self.last_title = title
-            send("title", title=title)
+            self.send("title", title=title)
+        if (self.visit and self.view.get_title()
+                and history_url(self.view.get_uri()) == self.visit[0]):
+            try:
+                self.host.library.update_title(self.visit, title)
+            except sqlite3.Error:
+                self.message("无法保存网页标题。")
 
     def edited(self, *_):
         self.editing = True
@@ -301,6 +678,7 @@ class Browser:
         self.uri()
 
     def uri(self, *_):
+        self.update_star()
         if not self.editing:
             url = self.view.get_uri() or ""
             if url.startswith("file:"):
@@ -316,11 +694,27 @@ class Browser:
         )
         self.back.set_sensitive(self.view.can_go_back())
         self.forward.set_sensitive(self.view.can_go_forward())
-        if not busy:
+        if event == WebKit2.LoadEvent.STARTED:
+            self.navigation += 1
+            self.loaded = False
+            self.visit = None
+        elif event == WebKit2.LoadEvent.COMMITTED:
+            self.loaded = True
+        elif not busy:
             self.title()
+            self.update_star()
+            if self.loaded:
+                try:
+                    self.visit = self.host.library.visit(self.view.get_uri(), self.page_title())
+                    self.host.refresh_libraries()
+                except sqlite3.Error:
+                    self.message("无法保存浏览历史。")
 
     def failed(self, _, event, url, error):
-        if not error.matches(WebKit2.network_error_quark(), WebKit2.NetworkError.CANCELLED):
+        self.loaded = False
+        if not (error.matches(WebKit2.network_error_quark(), WebKit2.NetworkError.CANCELLED)
+                or error.matches(WebKit2.policy_error_quark(),
+                                 WebKit2.PolicyError.FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE)):
             self.message("页面加载失败，请检查网址和网络。")
         return True
 
@@ -339,6 +733,9 @@ class Browser:
         return True
 
     def history(self, offset):
+        if self.library.box.get_visible():
+            self.library.hide()
+            return
         item = self.view.get_back_forward_list().get_nth_item(offset)
         if item:
             url = item.get_uri()
@@ -371,6 +768,8 @@ class Browser:
         self.navigate(url)
 
     def navigate(self, url):
+        if self.library.box.get_visible():
+            self.library.hide()
         self.editing = False
         self.view.grab_focus()
         self.view.load_uri(url)
@@ -382,6 +781,10 @@ class Browser:
         self.address.select_region(-1, 0)
 
     def show_find(self):
+        if self.library.box.get_visible():
+            self.library.filter.grab_focus()
+            self.library.filter.select_region(0, -1)
+            return
         self.findbar.show()
         self.search.grab_focus()
         self.search.select_region(0, -1)
@@ -409,7 +812,9 @@ class Browser:
         if key == Gdk.KEY_F6:
             self.child.focus_x11(False)
         elif key == Gdk.KEY_Escape:
-            if self.findbar.get_visible():
+            if self.library.box.get_visible():
+                self.library.hide()
+            elif self.findbar.get_visible():
                 self.hide_find()
             elif self.address.is_focus():
                 self.view.grab_focus()
@@ -424,14 +829,24 @@ class Browser:
         elif not control:
             return False
         elif key == Gdk.KEY_t or alt and key == Gdk.KEY_u:
-            send("new", url="")
+            self.send("new", url="")
         elif key == Gdk.KEY_w:
-            send("close")
+            self.send("close")
         elif key in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
-            send("previous" if shift else "next")
+            self.send("previous" if shift else "next")
         elif key == Gdk.KEY_p and shift:
             self.child.focus_x11(False)
-            send("palette")
+            self.send("palette")
+        elif key == Gdk.KEY_d:
+            self.bookmark()
+        elif key == Gdk.KEY_s and not shift and not alt:
+            self.download_page()
+        elif key == Gdk.KEY_o and shift:
+            self.library.show(False)
+        elif key == Gdk.KEY_h:
+            self.library.show(True)
+        elif key == Gdk.KEY_a and shift:
+            self.ask()
         elif key == Gdk.KEY_l:
             self.focus()
         elif key == Gdk.KEY_f:
@@ -454,8 +869,62 @@ class Browser:
             self.focus()
         elif op == "blur":
             self.child.focus_x11(False)
+        elif op == "notice":
+            self.message(args["text"])
         elif op == "navigate" and web_url(args["url"]):
             self.navigate(args["url"])
+
+
+class BrowserHost:
+    def __init__(self, parent):
+        self.tabs = {}
+        self.buffer = bytearray()
+        self.root = profile_path(parent)
+        if self.root is None:
+            self.context = WebKit2.WebContext.new_ephemeral()
+        else:
+            self.lock = (self.root / ".lock").open("a")
+            try:
+                fcntl.flock(self.lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("另一进程正在使用这份浏览器数据，请关闭后重试。") from None
+            manager = WebKit2.WebsiteDataManager(
+                base_data_directory=str(self.root / "data"),
+                base_cache_directory=str(self.root / "cache"),
+            )
+            manager.get_cookie_manager().set_persistent_storage(
+                str(self.root / "cookies.sqlite3"), WebKit2.CookiePersistentStorage.SQLITE
+            )
+            self.context = WebKit2.WebContext.new_with_website_data_manager(manager)
+        self.context.set_sandbox_enabled(True)
+        if not self.context.get_sandbox_enabled():
+            raise RuntimeError("无法启用 WebKit 沙箱。")
+        self.context.connect("download-started", self.download)
+        self.library = Library(self.root)
+
+    def download(self, _, download):
+        for browser in self.tabs.values():
+            if download.get_web_view() == browser.view:
+                browser.downloads.started(download)
+                return
+        download.connect("decide-destination", lambda *_: True)
+        download.cancel()
+
+    def refresh_libraries(self):
+        for browser in self.tabs.values():
+            browser.update_star()
+            if browser.library.box.get_visible():
+                browser.library.render(browser.library.offset)
+
+    def command(self, tab, op, **args):
+        if tab not in self.tabs:
+            if op != "show":
+                return
+            self.tabs[tab] = Browser(self, tab)
+        if op == "dispose":
+            self.tabs.pop(tab).close()
+        else:
+            self.tabs[tab].command(op, **args)
 
     def read(self, *_):
         try:
@@ -466,15 +935,25 @@ class Browser:
             self.buffer.extend(chunk)
             while b"\n" in self.buffer:
                 line, _, self.buffer = self.buffer.partition(b"\n")
-                self.command(**json.loads(line))
+                packet = json.loads(line)
+                try:
+                    self.command(**packet)
+                except Exception as error:
+                    send(packet["tab"], "error", message=str(error))
         except Exception as error:
             fatal(error)
             return False
         return True
 
+    def close(self):
+        for tab in list(self.tabs):
+            self.tabs.pop(tab).close()
+        self.library.db.close()
+
 
 def main():
-    global output, Gdk, GdkX11, GLib, Gtk, WebKit2
+    global output, Gdk, GdkX11, GLib, Gtk, Pango, WebKit2
+    os.umask(0o077)
     # Keep WebKit and its descendants' diagnostics out of the protocol.
     output = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
     os.dup2(2, 1)
@@ -487,18 +966,27 @@ def main():
         gi.require_version("Gdk", "3.0")
         gi.require_version("GdkX11", "3.0")
         gi.require_version("WebKit2", "4.1")
-        from gi.repository import Gdk, GdkX11, GLib, Gtk, WebKit2
+        from gi.repository import Gdk, GdkX11, GLib, Gtk, Pango, WebKit2
     except (ImportError, ValueError) as error:
-        send("error", message=f"需要安装 GTK 3 和 WebKit2 4.1 的 Python GI 支持。{error}")
+        send(0, "error", message=f"需要安装 GTK 3 和 WebKit2 4.1 的 Python GI 支持。{error}")
         return 1
     try:
         if not Gtk.init_check()[0]:
             raise RuntimeError("无法连接到 X11 显示。")
-        browser = Browser()
-        GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, browser.read)
-        Gtk.main()
+        provider = Gtk.CssProvider()
+        provider.load_from_data(STYLE)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+        host = BrowserHost(sys.argv[1])
+        GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, host.read)
+        try:
+            Gtk.main()
+        finally:
+            host.close()
     except Exception as error:
-        send("error", message=str(error))
+        send(0, "error", message=str(error))
         return 1
     return 0
 

@@ -2,7 +2,9 @@ use std::cell::{Cell, RefCell};
 use std::process::Stdio;
 use std::rc::Rc;
 
+use agent_ui::AgentPanel;
 use anyhow::{Context as _, Result, bail};
+use collections::HashMap;
 use futures::{AsyncBufReadExt, AsyncWriteExt, StreamExt, io::BufReader};
 use gpui::{
     App, Bounds, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Task, Window, canvas,
@@ -41,6 +43,8 @@ fn open_tab(
 enum Command {
     Show(Placement),
     Navigate { url: String },
+    Notice { text: String },
+    Dispose,
     Hide,
     Focus,
     Blur,
@@ -56,7 +60,109 @@ enum Event {
     Next,
     Previous,
     Palette,
+    Ask { text: String, source: String },
     Error { message: String },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Packet<T> {
+    tab: u64,
+    #[serde(flatten)]
+    payload: T,
+}
+
+// A single WebContext owns the cookie jar and website data for all windows.
+// WebKit's backing stores must not be shared by independent network processes.
+struct BrowserHost {
+    commands: Sender<Packet<Command>>,
+    routes: Rc<RefCell<HashMap<u64, Sender<Event>>>>,
+    _process: Task<()>,
+}
+
+impl gpui::Global for BrowserHost {}
+
+impl BrowserHost {
+    fn start(cx: &mut App) -> Self {
+        let (commands, receiver) = smol::channel::unbounded();
+        let routes = Rc::new(RefCell::new(HashMap::<u64, Sender<Event>>::default()));
+        let process = cx.spawn({
+            let routes = routes.clone();
+            async move |_| {
+                let result = run_browser(receiver, |packet| {
+                    if packet.tab == 0
+                        && let Event::Error { message } = &packet.payload
+                    {
+                        bail!("{message}");
+                    }
+                    if let Some(sender) = routes.borrow().get(&packet.tab) {
+                        sender.try_send(packet.payload).log_err();
+                    }
+                    Ok(())
+                })
+                .await;
+                if let Err(error) = result {
+                    log::error!("Embedded browser: {error:#}");
+                    for (_, sender) in routes.borrow_mut().drain() {
+                        sender
+                            .try_send(Event::Error {
+                                message: error.to_string(),
+                            })
+                            .log_err();
+                    }
+                }
+            }
+        });
+        Self {
+            commands,
+            routes,
+            _process: process,
+        }
+    }
+
+    fn connect(tab: u64, events: Sender<Event>, cx: &mut App) -> Connection {
+        if cx
+            .try_global::<Self>()
+            .is_none_or(|host| host.commands.is_closed())
+        {
+            let host = Self::start(cx);
+            cx.set_global(host);
+        }
+        let host = cx.global::<Self>();
+        host.routes.borrow_mut().insert(tab, events);
+        Connection {
+            tab,
+            commands: host.commands.clone(),
+            routes: host.routes.clone(),
+        }
+    }
+}
+
+struct Connection {
+    tab: u64,
+    commands: Sender<Packet<Command>>,
+    routes: Rc<RefCell<HashMap<u64, Sender<Event>>>>,
+}
+
+impl Connection {
+    fn send(&self, payload: Command) {
+        if self
+            .commands
+            .try_send(Packet {
+                tab: self.tab,
+                payload,
+            })
+            .is_err()
+        {
+            log::debug!("Browser process unavailable");
+        }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.routes.borrow_mut().remove(&self.tab);
+        self.send(Command::Dispose);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -77,7 +183,7 @@ fn parent_id(window: &Window) -> Option<u64> {
 }
 
 struct Surface {
-    commands: Sender<Command>,
+    connection: Option<Connection>,
     initial_url: RefCell<Option<String>>,
     placement: Cell<Option<Placement>>,
     generation: Cell<u64>,
@@ -85,8 +191,8 @@ struct Surface {
 
 impl Surface {
     fn send(&self, command: Command) {
-        if let Err(error) = self.commands.try_send(command) {
-            log::debug!("Browser process unavailable: {error}");
+        if let Some(connection) = &self.connection {
+            connection.send(command);
         }
     }
 
@@ -139,7 +245,7 @@ struct Browser {
     surface: Rc<Surface>,
     blocked: bool,
     error: Option<SharedString>,
-    _process: Option<Task<()>>,
+    _events: Option<Task<()>>,
 }
 
 impl Browser {
@@ -149,9 +255,11 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (commands, receiver) = smol::channel::unbounded();
+        let supported = parent_id(window).is_some();
+        let (events, receiver) = smol::channel::unbounded();
         let surface = Rc::new(Surface {
-            commands,
+            connection: supported
+                .then(|| BrowserHost::connect(cx.entity_id().as_u64(), events, cx)),
             initial_url: RefCell::new(url),
             placement: Cell::new(None),
             generation: Cell::new(0),
@@ -171,21 +279,16 @@ impl Browser {
             cx.notify();
         })
         .detach();
-        let supported = parent_id(window).is_some();
-        let process = supported.then(|| {
+        let events = supported.then(|| {
             cx.spawn_in(window, async move |view, cx| {
-                let result = run_browser(receiver, |event| {
-                    view.update_in(cx, |this, window, cx| this.handle(event, window, cx))?
-                })
-                .await;
-                if let Err(error) = result {
-                    log::error!("Embedded browser: {error:#}");
-                    view.update(cx, |this, cx| {
-                        this.surface.hide();
-                        this.error = Some(format!("Browser unavailable: {error}").into());
-                        cx.notify();
-                    })
-                    .log_err();
+                while let Ok(event) = receiver.recv().await {
+                    if view
+                        .update_in(cx, |this, window, cx| this.handle(event, window, cx))
+                        .log_err()
+                        .is_none()
+                    {
+                        break;
+                    }
                 }
             })
         });
@@ -195,11 +298,11 @@ impl Browser {
             surface,
             blocked: modals.read(cx).has_active_modal(),
             error: (!supported).then(|| "The embedded browser requires X11 or XWayland.".into()),
-            _process: process,
+            _events: events,
         }
     }
 
-    fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+    fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Title { title } => {
                 let title: String = title.chars().filter(|c| !c.is_control()).take(80).collect();
@@ -210,7 +313,11 @@ impl Browser {
                 };
                 cx.emit(ItemEvent::UpdateTab);
             }
-            Event::Error { message } => bail!("{message}"),
+            Event::Error { message } => {
+                self.surface.hide();
+                self.error = Some(format!("浏览器不可用。{message}").into());
+                cx.notify();
+            }
             _ if self.surface.placement.get().is_none() || self.blocked => {}
             Event::Close => cx.emit(ItemEvent::CloseItem),
             Event::New { url } => {
@@ -221,7 +328,7 @@ impl Browser {
                 {
                     Some(url)
                 } else {
-                    return Ok(());
+                    return;
                 };
                 // Changing the active tab synchronously would borrow this item again.
                 let focus = self.focus.clone();
@@ -231,6 +338,21 @@ impl Browser {
                     {
                         focus.focus(window, cx);
                         workspace.update(cx, |workspace, cx| open_tab(workspace, url, window, cx));
+                    }
+                });
+            }
+            Event::Ask { text, source } => {
+                let surface = self.surface.clone();
+                window.defer(cx, move |window, cx| {
+                    if surface.placement.get().is_none() {
+                        return;
+                    }
+                    if let Err(error) = ask_codex(&text, &source, window, cx) {
+                        surface.send(Command::Notice {
+                            text: error.to_string(),
+                        });
+                    } else {
+                        surface.send(Command::Blur);
                     }
                 });
             }
@@ -246,18 +368,43 @@ impl Browser {
                 window.dispatch_action(action, cx);
             }
         }
-        Ok(())
     }
 }
 
+fn ask_codex(text: &str, source: &str, window: &mut Window, cx: &mut App) -> Result<()> {
+    let workspace = Workspace::for_window(window, cx).context("当前工作区已关闭。")?;
+    let panel = workspace
+        .read(cx)
+        .panel::<AgentPanel>(cx)
+        .context("请先启用 Agent 面板。")?;
+    panel.update(cx, |panel, cx| {
+        panel.new_browser_draft(text, source, window, cx)
+    })?;
+    workspace.update(cx, |workspace, cx| {
+        workspace.focus_panel::<AgentPanel>(window, cx);
+    });
+    Ok(())
+}
+
 async fn run_browser(
-    commands: Receiver<Command>,
-    mut on_event: impl FnMut(Event) -> Result<()>,
+    commands: Receiver<Packet<Command>>,
+    mut on_event: impl FnMut(Packet<Event>) -> Result<()>,
 ) -> Result<()> {
     // Keep GTK's event loop separate from GPUI. Embed the helper at build time so
     // opening a project can never select a Python module from its working tree.
     let mut child = smol::process::Command::new("/usr/bin/python3")
-        .args(["-I", "-B", "-u", "-c", include_str!("browser_webkit.py")])
+        .args([
+            "-I",
+            "-B",
+            "-u",
+            "-c",
+            concat!(
+                include_str!("browser_downloads.py"),
+                "\n",
+                include_str!("browser_webkit.py")
+            ),
+        ])
+        .arg(paths::data_dir())
         .current_dir("/")
         .env("GDK_BACKEND", "x11")
         .stdin(Stdio::piped())

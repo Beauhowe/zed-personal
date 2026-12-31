@@ -1,8 +1,12 @@
-"""Address-bar checks run without GTK, a display or network access."""
+"""Browser checks without GTK, a display or network access."""
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+import browser_webkit as web
 from browser_webkit import address_url, web_url
 
 
@@ -44,3 +48,106 @@ class AddressTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(web_url(text))
                 self.assertIsNone(address_url(text))
+
+
+class LibraryTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.parent = Path(temp.name) / "zed-personal"
+        self.parent.mkdir()
+        self.root = web.profile_path(self.parent)
+        self.library = web.Library(self.root)
+        self.addCleanup(self.library.db.close)
+        self.url = "https://example.org/研究?id=42"
+
+    def test_requires_private_personal_directory(self):
+        self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
+        self.assertIsNone(web.profile_path(self.parent.with_name("zed")))
+        self.assertIsNone(web.profile_path("zed-personal"))
+        self.root.chmod(0o755)
+        with self.assertRaises(ValueError):
+            web.profile_path(self.parent)
+        self.root.chmod(0o700)
+        (self.root / "cookies.sqlite3").symlink_to(self.parent / "shared")
+        with self.assertRaises(ValueError):
+            web.profile_path(self.parent)
+
+    def test_bookmarks_and_history_are_independent_after_restart(self):
+        bookmark = self.url + "#abstract"
+        self.assertTrue(self.library.toggle(bookmark, "Résumé 论文"))
+        self.library.visit(bookmark, "另一标题")
+        self.library.db.close()
+        reopened = web.Library(self.root)
+        self.addCleanup(reopened.db.close)
+        self.assertTrue(reopened.bookmarked(bookmark))
+        self.assertEqual(reopened.rows(False, "  RÉSUMÉ ", 0)[0][:2], (bookmark, "Résumé 论文"))
+        self.assertEqual(reopened.rows(True, "标题", 0)[0][0], self.url)
+        self.assertEqual(reopened.rows(True, "研究", 0)[0][0], self.url)
+        reopened.clear_history()
+        self.assertFalse(reopened.rows(True, "", 0))
+        self.assertFalse(reopened.toggle(bookmark, "Résumé"))
+        self.assertFalse(reopened.bookmarked(bookmark))
+
+    def test_history_excludes_local_documents_and_sensitive_callbacks(self):
+        for url in ("file:///tmp/Paper.pdf", "about:blank", "https://a:b@example.org/",
+                    "data:text/html,hidden", "javascript:alert(1)", self.url + "x" * 8200):
+            self.assertIsNone(self.library.visit(url, "private"))
+            with self.assertRaises(ValueError):
+                self.library.toggle(url, "private")
+        for key in ("code", "ACCESS_TOKEN", "%74oken", "api_key", "X-Amz-Signature"):
+            self.assertIsNone(self.library.visit(f"{self.url}&{key}=secret", "private"))
+        self.assertFalse(self.library.rows(True, "", 0))
+        self.assertEqual(web.history_url(self.url + "#access_token=abc"), self.url)
+
+    def test_late_title_never_recreates_or_replaces_history(self):
+        with patch.object(web.time, "time_ns", side_effect=[22, 32]):
+            old = self.library.visit(self.url, "example.org")
+            self.assertTrue(self.library.update_title(old, "论文 A"))
+            self.assertEqual(len(self.library.rows(True, "论文", 0)), 1)
+            latest = self.library.visit(self.url, "论文 B")
+        self.assertFalse(self.library.update_title(old, "迟到的 A"))
+        self.assertEqual(self.library.rows(True, "", 0), [(self.url, "论文 B", 32)])
+        self.library.remove(True, self.url)
+        self.assertFalse(self.library.update_title(latest, "迟到的 B"))
+        self.assertFalse(self.library.rows(True, "", 0))
+
+    def test_recent_unique_pages_and_literal_search(self):
+        with patch.object(web, "HISTORY_LIMIT", 3), patch.object(web.time, "time_ns", side_effect=range(5)):
+            for name in ("first", "second", "third", "second", "fourth"):
+                self.library.visit(f"https://example.org/{name}", name + " 100%_")
+        self.assertEqual([r[1] for r in self.library.rows(True, "%_", 0)],
+                         ["fourth 100%_", "second 100%_", "third 100%_"])
+        self.assertFalse(self.library.rows(True, "first", 0))
+        self.assertFalse(self.library.rows(True, "' OR 1=1 --", 0))
+        self.assertEqual(len(self.library.rows(True, "", 2)), 1)
+
+
+class SelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.browser = web.Browser.__new__(web.Browser)
+        self.browser.closed = False
+        self.browser.navigation = 1
+        self.browser.window = Mock()
+        self.browser.message = Mock()
+        self.browser.send = Mock()
+        self.view = Mock()
+        self.url = "https://example.org/work?code=private#hidden"
+        self.view.get_uri.return_value = self.url
+
+    def selected(self, text, navigation=1):
+        self.view.evaluate_javascript_finish.return_value.to_string.return_value = text
+        self.browser.selected(self.view, None, (self.url, navigation))
+
+    def test_only_selection_and_source_path_cross_the_bridge(self):
+        self.selected("  选中这段话  ")
+        self.browser.send.assert_called_once_with("ask", text="选中这段话",
+                                                 source="https://example.org/work")
+
+    def test_empty_oversize_stale_and_hidden_selections_are_ignored(self):
+        self.selected(" ")
+        self.selected("字" * 12001)
+        self.selected("old page", 2)
+        self.browser.window.get_visible.return_value = False
+        self.selected("hidden")
+        self.browser.send.assert_not_called()
