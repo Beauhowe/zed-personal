@@ -50,17 +50,36 @@
 | --- | --- |
 | `Ctrl+L`、`Ctrl+F` | 编辑地址、页内查找 |
 | `Alt+←`、`Alt+→` | 后退、前进 |
+| `Ctrl+D`、`Ctrl+Shift+O` | 切换当前网页的收藏状态、打开书签 |
+| `Ctrl+H` | 打开浏览历史，管理网站数据 |
+| `Ctrl+S` | 请求下载当前 HTTP(S) 地址的原始文件 |
+| `Ctrl+Shift+A` | 将网页选文放入 Codex 草稿 |
 | `Ctrl+R`、`Ctrl+Shift+R` | 刷新、忽略缓存刷新 |
 | `Ctrl++`、`Ctrl+-`、`Ctrl+0` | 放大、缩小、恢复原始大小 |
 | `Ctrl+T`、`Ctrl+W` | 新建、关闭浏览器标签 |
 | `Ctrl+Tab`、`Ctrl+Shift+Tab` | 切换同一窗格内的标签 |
 | `Ctrl+Shift+P`、`F6` | 打开命令面板、把键盘焦点交还给 Zed |
 
-每个浏览器标签使用独立的临时 WebKit 会话，登录状态不在标签之间共享，关闭后不保留。当前禁用文件上传、下载和网站权限请求。网页不能直接打开本机文件。阅读本地 PDF 时，请在地址栏输入绝对路径。
+### 登录、书签与历史
+
+通过 `script/zed-personal` 启动后，浏览器标签共享同一份网站数据。默认位置为 `~/.local/share/zed-personal/browser/`，遵循 `XDG_DATA_HOME`。Cookie、缓存、网站存储、书签和历史可能包含敏感数据，保存在本机私有目录，未额外加密。其他名称的数据目录使用临时浏览模式。不要在多个进程中同时打开同一份浏览器资料。
+
+- **保留登录** 取决于网站。WebKit 会保存[网站指定了过期时间的 Cookie](https://webkitgtk.org/reference/webkit2gtk/stable/method.CookieManager.set_persistent_storage.html)，会话 Cookie 随应用退出失效。按 `Ctrl+H` → **清除网站数据** 并再次确认，可清除所有网站的 Cookie、缓存和存储。仍打开的页面可能重新写入数据。
+- **书签和历史** 都可按标题或网址搜索。按回车打开首条结果，点右侧垃圾桶删除一条，按 `Esc` 返回网页。书签保留手动收藏的完整网址。历史只记录最近 2,000 个不同的 HTTP(S) 地址，忽略片段、本地 PDF 和含部分常见登录凭据参数的地址。其他查询参数仍可能保留。**清空历史** 不影响登录或书签。
+
+### 下载文件
+
+点击网站的下载链接，或按 `Ctrl+S` 重新请求当前网址。工具栏显示来源和建议文件名，鼠标悬停可查看保存路径。确认 **保存** 后写入系统下载目录，未配置时使用 `~/Downloads`。重名时自动添加 ` (1)` 等后缀。每个标签同时支持一项下载，取消或关掉标签会中止未完成的下载。下载目录需支持硬链接，异常退出可能留下 `.zed-*` 临时目录。
+
+`Ctrl+S` 保存服务器返回的原始文件，例如在线 PDF 或 HTML。动态网页的脚本、图片等资源不会一同打包。仅支持 HTTP(S) 下载。文件上传、网站权限请求和网页直接访问本地文件仍然禁用。
+
+### 选中文字问 Codex
+
+在未共享的本地项目中配置 Codex 后，用鼠标选中网页正文，点工具栏的 **AI** 或按 `Ctrl+Shift+A`。个人版会新建待审核草稿，默认请求用中文解释选文、梳理要点和术语。草稿引用所选文字和来源网址，去掉网址的查询参数和片段，需手动确认发送。选文最多 12,000 个字符，表单、嵌入框和本地 PDF 不在支持范围内。
 
 ## 编译和运行
 
-按 [Linux 构建指南](docs/src/development/linux.md) 准备 Zed 的开发依赖。浏览器还需要 X11、系统 Python 3、PyGObject、GTK 3 和 WebKitGTK 4.1。Ubuntu 24.04 可使用以下命令。
+按 [Linux 构建指南](docs/src/development/linux.md) 准备 Zed 的开发依赖。浏览器还需要 X11、系统 Python 3、PyGObject、GTK 3 和 WebKitGTK 4.1 接口。下载确认和网页选文需要 WebKitGTK 2.40 或更新版本。Ubuntu 24.04 可使用以下命令。
 
 ```sh
 sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1
@@ -70,10 +89,10 @@ cargo build --locked -p zed --bin zed
 
 启动脚本使用 `$XDG_DATA_HOME/zed-personal`（默认 `~/.local/share/zed-personal`），配置在该目录的 `config/settings.json`。可以和稳定版并存。脚本使用 X11，在 Wayland 桌面上需要 XWayland。开发版从本地构建目录运行，更新后需重新编译。
 
-[Rust 端](crates/zed/src/zed/browser.rs) 将浏览器注册为工作区标签，控制显示区域和焦点。[WebKitGTK 端](crates/zed/src/zed/browser_webkit.py) 运行在单独进程中，通过标准输入输出与 Zed 通信。Python 源码编译时嵌入二进制，修改后也需要重新构建。地址栏规则可以脱离图形环境单独测试。
+[Rust 端](crates/zed/src/zed/browser.rs) 将浏览器注册为工作区标签，控制显示区域和焦点。[WebKitGTK 端](crates/zed/src/zed/browser_webkit.py) 运行在单独进程中，通过标准输入输出与 Zed 通信。Python 源码编译时嵌入二进制，修改后也需要重新构建。[下载逻辑](crates/zed/src/zed/browser_downloads.py) 和浏览器数据处理可以脱离图形环境单独测试。
 
 ```sh
-python3 -B -m unittest discover -s crates/zed/src/zed -p test_browser_webkit.py -v
+python3 -B -m unittest discover -s crates/zed/src/zed -p 'test_browser*.py' -v
 ```
 
 ---
