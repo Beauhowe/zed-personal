@@ -1,3 +1,5 @@
+mod memory;
+
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -19,7 +21,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    AgentPanel, ExternalSourcePrompt,
+    AgentPanel, ExternalSourcePrompt, conversation_backup as backup,
     conversation_files::{self, Record},
     open_markdown_in_workspace,
     thread_import::codex_history,
@@ -34,12 +36,15 @@ enum Source {
     Codex,
     Stable,
     Files,
+    Backups,
+    Memory,
 }
 
 #[derive(Clone)]
 enum Entry {
     Thread(ThreadMetadata),
     File(Record),
+    Backup(backup::Record),
 }
 
 impl Entry {
@@ -47,6 +52,7 @@ impl Entry {
         let title = match self {
             Self::Thread(thread) => thread.display_title().to_string(),
             Self::File(file) => file.title.clone(),
+            Self::Backup(record) => record.title.clone(),
         };
         // Some clients use an entire first prompt as the title.
         util::truncate_and_trailoff(title.trim().lines().next().unwrap_or_default(), 128)
@@ -72,6 +78,19 @@ impl Entry {
                 )
             }
             Self::File(file) => format!("{}   ·   {} KB", file.source, file.bytes.div_ceil(1024)),
+            Self::Backup(record) => format!(
+                "{} 条消息   ·   {}   ·   {}",
+                record.count,
+                record
+                    .updated_at
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M"),
+                record
+                    .project
+                    .first()
+                    .map(|path| path.to_string_lossy())
+                    .unwrap_or_default()
+            ),
         }
     }
 
@@ -82,6 +101,14 @@ impl Entry {
         let contains = |text: &str| text.to_lowercase().contains(query);
         match self {
             Self::File(file) => contains(&file.title) || contains(&file.source),
+            Self::Backup(record) => {
+                contains(&record.title)
+                    || contains(&record.session_id)
+                    || record
+                        .project
+                        .iter()
+                        .any(|path| contains(&path.to_string_lossy()))
+            }
             Self::Thread(thread) => {
                 contains(&thread.display_title())
                     || contains(thread.agent_id.as_ref())
@@ -193,6 +220,8 @@ pub struct ConversationCenter {
     pending_scan: Option<Task<()>>,
     busy: bool,
     confirm_remove: Option<String>,
+    backup_enabled: Option<bool>,
+    memory: Option<memory::ProjectMemory>,
 }
 
 impl ConversationCenter {
@@ -232,6 +261,8 @@ impl ConversationCenter {
             pending_scan: None,
             busy: false,
             confirm_remove: None,
+            backup_enabled: None,
+            memory: None,
         };
         center.history(cx);
         center
@@ -274,6 +305,19 @@ impl ConversationCenter {
         Ok(workspace)
     }
 
+    fn current_project(&self, cx: &App) -> Result<Vec<PathBuf>> {
+        let workspace = self.local_workspace(cx)?;
+        let project = workspace.read(cx).project().read(cx);
+        ensure!(
+            project.visible_worktrees(cx).next().is_some(),
+            "请先打开本地项目文件夹"
+        );
+        let mut paths = project.default_path_list(cx).paths().to_vec();
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+
     fn codex_panel(&self, cx: &App) -> Result<Entity<AgentPanel>> {
         let workspace = self.local_workspace(cx)?;
         let project = workspace.read(cx).project().read(cx);
@@ -296,19 +340,25 @@ impl ConversationCenter {
     }
 
     fn switch(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || !self.can_leave_memory(cx) {
             return;
         }
+        self.memory = None;
         // A slow agent must not block the local library or replace a different tab's results.
         self.pending_scan = None;
         self.source = source;
         self.search
             .update(cx, |editor, cx| editor.clear(window, cx));
+        if source != Source::Memory {
+            window.focus(&self.search.read(cx).focus_handle(cx), cx);
+        }
         self.entries.clear();
         self.filter(cx);
         match source {
             Source::History => self.history(cx),
             Source::Files => self.update_files(Vec::new(), None, cx),
+            Source::Backups => self.update_backups(None, None, cx),
+            Source::Memory => self.load_memory(window, cx),
             Source::Stable | Source::Codex => {
                 let request = if source == Source::Stable {
                     cx.background_spawn(async { stable_history(paths::data_dir()) })
@@ -376,7 +426,7 @@ impl ConversationCenter {
                 .session_id
                 .as_ref()
                 .is_some_and(|id| store.read(cx).entry_by_session(id).is_none()),
-            Entry::File(_) => false,
+            Entry::File(_) | Entry::Backup(_) => false,
         });
         self.status = format!("已导入 {count} 条。到“我的对话”中打开即可接续。").into();
         self.filter(cx);
@@ -462,9 +512,63 @@ impl ConversationCenter {
         .detach_and_log_err(cx);
     }
 
-    fn open_file(
+    fn update_backups(
         &mut self,
-        file: Record,
+        enabled: Option<bool>,
+        remove: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.local_workspace(cx) {
+            self.status = error.to_string().into();
+            return;
+        }
+        self.busy = true;
+        self.backup_enabled = None;
+        self.status = "正在读取本地备份…".into();
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            ensure!(
+                paths::data_dir().ends_with("zed-personal"),
+                "请通过 zed-personal 启动个人版"
+            );
+            let root = backup::root();
+            if let Some(enabled) = enabled {
+                backup::set_enabled(&root, enabled)?;
+            }
+            if let Some(id) = remove {
+                backup::remove(&root, &id)?;
+            }
+            anyhow::Ok((backup::is_enabled(&root)?, backup::list(&root)?))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok((enabled, records)) => {
+                        this.backup_enabled = Some(enabled);
+                        this.entries = records.into_iter().map(Entry::Backup).collect();
+                        this.status = if !enabled {
+                            "自动备份已暂停，已有副本仍可使用。".into()
+                        } else if let Some(error) =
+                            cx.try_global::<BackupStatus>().and_then(|s| s.0.as_ref())
+                        {
+                            error.clone().into()
+                        } else {
+                            "已开启 · 在本机以明文保存本地 Codex 会话的可见文本。".into()
+                        };
+                    }
+                    Err(error) => this.status = error.to_string().into(),
+                }
+                this.filter(cx);
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn open_copy(
+        &mut self,
+        index: usize,
         continue_chat: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -472,22 +576,68 @@ impl ConversationCenter {
         if self.busy {
             return;
         }
+        let Some(entry) = self.entries.get(index).cloned() else {
+            return;
+        };
+        let project = match &entry {
+            Entry::Backup(record) if continue_chat => Some(record.project.clone()),
+            _ => None,
+        };
+        self.open_document(
+            move || match entry {
+                Entry::File(file) => {
+                    Ok((file.title, conversation_files::read(&library(), &file.id)?))
+                }
+                Entry::Backup(record) => {
+                    let snapshot = backup::read(&backup::root(), &record.id)?;
+                    ensure!(
+                        snapshot.project == record.project
+                            && snapshot.session_id == record.session_id,
+                        "备份已变化，请重新加载"
+                    );
+                    let text = memory::transcript(&snapshot);
+                    Ok((snapshot.title, text))
+                }
+                Entry::Thread(_) => anyhow::bail!("请选择本地副本"),
+            },
+            project,
+            continue_chat,
+            window,
+            cx,
+        );
+    }
+
+    fn open_document(
+        &mut self,
+        read: impl FnOnce() -> Result<(String, String)> + Send + 'static,
+        project: Option<Vec<PathBuf>>,
+        continue_chat: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = true;
+        cx.notify();
         let task = cx.background_spawn(async move {
-            let text = conversation_files::read(&library(), &file.id)?;
+            let (title, text) = read()?;
             let draft = if continue_chat {
                 Some(handoff(&text).context("该对话没有可接续的内容")?)
             } else {
                 None
             };
-            anyhow::Ok((text, draft))
+            anyhow::Ok((title, text, draft))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
-                let result = result.and_then(|(text, draft)| {
+                let result = result.and_then(|(title, text, draft)| {
                     let workspace = this.local_workspace(cx)?;
+                    if let Some(expected) = project {
+                        ensure!(
+                            this.current_project(cx)? == expected,
+                            "请先在原项目中打开对话中心，再接续这条记录。"
+                        );
+                    }
                     if let Some(draft) = draft {
                         let panel = this.codex_panel(cx)?;
                         cx.emit(DismissEvent);
@@ -498,7 +648,7 @@ impl ConversationCenter {
                             panel.update(cx, |panel, cx| panel.new_codex_draft(draft, window, cx));
                         });
                     } else {
-                        open_markdown_in_workspace(file.title, text, workspace, window, cx)
+                        open_markdown_in_workspace(title, text, workspace, window, cx)
                             .detach_and_log_err(cx);
                         cx.emit(DismissEvent);
                     }
@@ -525,7 +675,7 @@ impl ConversationCenter {
                 window.defer(cx, move |window, cx| open(thread, window, cx));
             }
             Some(Entry::Thread(_)) => self.import_threads(Some(index), cx),
-            Some(Entry::File(file)) => self.open_file(file.clone(), false, window, cx),
+            Some(Entry::File(_) | Entry::Backup(_)) => self.open_copy(index, false, window, cx),
             None => {}
         }
     }
@@ -544,6 +694,7 @@ impl ConversationCenter {
                     Entry::Thread(_) if self.source == Source::History => (IconName::Chat, "打开"),
                     Entry::Thread(_) => (IconName::Download, "导入"),
                     Entry::File(_) => (IconName::FileTextOutlined, "查看"),
+                    Entry::Backup(_) => (IconName::HistoryRerun, "查看"),
                 };
                 let mut row = h_flex()
                     .id(("conversation", index))
@@ -568,9 +719,12 @@ impl ConversationCenter {
                                     .truncate_middle(),
                             ),
                     );
-                if let Entry::File(file) = entry {
-                    let file = file.clone();
-                    let id = file.id.clone();
+                let copy_id = match entry {
+                    Entry::File(file) => Some(&file.id),
+                    Entry::Backup(record) => Some(&record.id),
+                    Entry::Thread(_) => None,
+                };
+                if let Some(id) = copy_id.cloned() {
                     let confirming = self.confirm_remove.as_ref() == Some(&id);
                     if confirming {
                         row = row
@@ -579,7 +733,11 @@ impl ConversationCenter {
                                     .color(Color::Error)
                                     .disabled(self.busy)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.update_files(Vec::new(), Some(id.clone()), cx);
+                                        if this.source == Source::Backups {
+                                            this.update_backups(None, Some(id.clone()), cx);
+                                        } else {
+                                            this.update_files(Vec::new(), Some(id.clone()), cx);
+                                        }
                                     })),
                             )
                             .child(Button::new(("cancel", index), "取消").on_click(cx.listener(
@@ -593,7 +751,11 @@ impl ConversationCenter {
                     row = row
                         .child(
                             IconButton::new(("delete", index), IconName::Trash)
-                                .tooltip(Tooltip::text("仅移除对话中心的副本"))
+                                .tooltip(Tooltip::text(if self.source == Source::Backups {
+                                    "仅移除本地备份。开启备份时，再次加载原会话会重新备份。"
+                                } else {
+                                    "仅移除对话中心的副本"
+                                }))
                                 .disabled(self.busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm_remove = Some(id.clone());
@@ -608,7 +770,7 @@ impl ConversationCenter {
                                 ))
                                 .disabled(self.busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_file(file.clone(), true, window, cx);
+                                    this.open_copy(index, true, window, cx);
                                 })),
                         );
                 }
@@ -629,9 +791,20 @@ impl ConversationCenter {
 }
 
 impl EventEmitter<DismissEvent> for ConversationCenter {}
-impl ModalView for ConversationCenter {}
+impl ModalView for ConversationCenter {
+    fn on_before_dismiss(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> workspace::DismissDecision {
+        workspace::DismissDecision::Dismiss(self.can_leave_memory(cx))
+    }
+}
 impl Focusable for ConversationCenter {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if let Some(memory) = &self.memory {
+            return memory.editor.read(cx).focus_handle(cx);
+        }
         self.search.read(cx).focus_handle(cx)
     }
 }
@@ -640,6 +813,7 @@ impl Render for ConversationCenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.filtered.len();
         let file_mode = self.source == Source::Files;
+        let backup_mode = self.source == Source::Backups;
         let scanning = matches!(self.source, Source::Codex | Source::Stable);
         let height =
             (window.viewport_size().height * 0.48).min(rems(25.).to_pixels(window.rem_size()));
@@ -648,6 +822,8 @@ impl Render for ConversationCenter {
             (Source::Codex, "扫描 Codex"),
             (Source::Stable, "读取稳定版"),
             (Source::Files, "本地文件"),
+            (Source::Backups, "自动备份"),
+            (Source::Memory, "项目记忆"),
         ];
         v_flex()
             .id("conversation-center")
@@ -669,7 +845,7 @@ impl Render for ConversationCenter {
                             .child(Icon::new(IconName::HistoryRerun).color(Color::Accent))
                             .child(Label::new("AI 对话管理中心").weight(gpui::FontWeight::SEMIBOLD))
                             .child(
-                                Label::new("v0.2")
+                                Label::new("v0.3")
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             ),
@@ -680,117 +856,151 @@ impl Render for ConversationCenter {
                     ),
             )
             .child(
-                h_flex()
-                    .gap_1()
-                    .px_3()
-                    .py_1()
-                    .children(
-                        tabs.into_iter()
-                            .enumerate()
-                            .map(|(index, (source, label))| {
-                                Button::new(("source", index), label)
-                                    .when(source == self.source, |button| {
-                                        button.style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                                    })
-                                    .toggle_state(source == self.source)
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.switch(source, window, cx)
-                                    }))
-                            }),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .mx_3()
-                    .my_2()
-                    .p_1p5()
-                    .gap_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().colors().border)
-                    .bg(cx.theme().colors().editor_background)
-                    .child(
-                        Icon::new(IconName::MagnifyingGlass)
-                            .size(IconSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(div().min_w_0().flex_1().child(self.search.clone()))
-                    .child(
-                        Label::new(format!("{count} 条"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .id("center-results")
-                    .h(height)
-                    .border_y_1()
-                    .border_color(cx.theme().colors().border)
-                    .when(count == 0, |view| {
-                        let hint = if self.busy || self.pending_scan.is_some() {
-                            "正在读取…"
-                        } else if !self.entries.is_empty() {
-                            "未找到匹配的记录"
-                        } else if file_mode {
-                            "选择 JSON 或 Markdown，或在上方粘贴文件绝对路径"
-                        } else if scanning {
-                            "暂无可导入的对话"
-                        } else {
-                            "扫描 Codex、读取 Zed 稳定版，或导入本地文件"
-                        };
-                        view.justify_center()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(IconName::FolderOpen).color(Color::Muted))
-                            .child(Label::new(hint).color(Color::Muted))
-                    })
-                    .when(count > 0, |view| {
-                        view.child(
-                            uniform_list("center-list", count, cx.processor(Self::rows))
-                                .size_full()
-                                .track_scroll(&self.scroll),
-                        )
-                        .vertical_scrollbar_for(&self.scroll, window, cx)
-                    }),
-            )
-            .child(
-                h_flex()
-                    .min_h(rems(3.2))
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .child(
-                        div().min_w_0().flex_1().child(
-                            Label::new(self.status.clone())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                    )
-                    .when(scanning, |view| {
-                        view.child(
-                            Button::new("import-visible", format!("导入当前结果 ({count})"))
-                                .style(ButtonStyle::Filled)
-                                .disabled(self.busy || count == 0)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.import_threads(None, cx)),
-                                ),
-                        )
-                    })
-                    .when(file_mode, |view| {
-                        view.child(
-                            Button::new("import-files", "导入文件…")
-                                .style(ButtonStyle::Filled)
+                h_flex().gap_1().flex_wrap().px_3().py_1().children(
+                    tabs.into_iter()
+                        .enumerate()
+                        .map(|(index, (source, label))| {
+                            Button::new(("source", index), label)
+                                .when(source == self.source, |button| {
+                                    button.style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                                })
+                                .toggle_state(source == self.source)
                                 .disabled(self.busy)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.choose_files(window, cx)
-                                    }),
-                                ),
-                        )
-                    }),
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.switch(source, window, cx)
+                                }))
+                        }),
+                ),
             )
+            .when(self.source == Source::Memory, |center| {
+                center.child(self.render_memory(height, window, cx))
+            })
+            .when(self.source != Source::Memory, |center| {
+                center
+                    .child(
+                        h_flex()
+                            .mx_3()
+                            .my_2()
+                            .p_1p5()
+                            .gap_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().colors().border)
+                            .bg(cx.theme().colors().editor_background)
+                            .child(
+                                Icon::new(IconName::MagnifyingGlass)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(div().min_w_0().flex_1().child(self.search.clone()))
+                            .child(
+                                Label::new(format!("{count} 条"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("center-results")
+                            .h(height)
+                            .border_y_1()
+                            .border_color(cx.theme().colors().border)
+                            .when(count == 0, |view| {
+                                let hint = if self.busy || self.pending_scan.is_some() {
+                                    "正在读取…"
+                                } else if !self.entries.is_empty() {
+                                    "未找到匹配的记录"
+                                } else if file_mode {
+                                    "选择 JSON 或 Markdown，或在上方粘贴文件绝对路径"
+                                } else if backup_mode {
+                                    "尚无备份。开启后，打开或继续一条本地 Codex 会话。"
+                                } else if scanning {
+                                    "暂无可导入的对话"
+                                } else {
+                                    "扫描 Codex、读取 Zed 稳定版，或导入本地文件"
+                                };
+                                view.justify_center()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Icon::new(IconName::FolderOpen).color(Color::Muted))
+                                    .child(Label::new(hint).color(Color::Muted))
+                            })
+                            .when(count > 0, |view| {
+                                view.child(
+                                    uniform_list("center-list", count, cx.processor(Self::rows))
+                                        .size_full()
+                                        .track_scroll(&self.scroll),
+                                )
+                                .vertical_scrollbar_for(
+                                    &self.scroll,
+                                    window,
+                                    cx,
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .min_h(rems(3.2))
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .child(
+                                div().min_w_0().flex_1().child(
+                                    Label::new(self.status.clone())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                ),
+                            )
+                            .when(scanning, |view| {
+                                view.child(
+                                    Button::new(
+                                        "import-visible",
+                                        format!("导入当前结果 ({count})"),
+                                    )
+                                    .style(ButtonStyle::Filled)
+                                    .disabled(self.busy || count == 0)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.import_threads(None, cx)),
+                                    ),
+                                )
+                            })
+                            .when(file_mode, |view| {
+                                view.child(
+                                    Button::new("import-files", "导入文件…")
+                                        .style(ButtonStyle::Filled)
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.choose_files(window, cx)
+                                        })),
+                                )
+                            })
+                            .when(backup_mode, |view| {
+                                view.when_some(self.backup_enabled, |view, enabled| {
+                                    view.child(
+                                        Button::new(
+                                            "toggle-backup",
+                                            if enabled {
+                                                "暂停自动备份"
+                                            } else {
+                                                "开启自动备份"
+                                            },
+                                        )
+                                        .style(ButtonStyle::Outlined)
+                                        .disabled(self.busy)
+                                        .tooltip(Tooltip::text(
+                                            "此开关适用于个人版的所有本地项目，重启后仍生效。",
+                                        ))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.update_backups(Some(!enabled), None, cx);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
+                            }),
+                    )
+            })
     }
 }
 
