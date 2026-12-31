@@ -133,6 +133,7 @@ pub enum ThreadsArchiveViewEvent {
     Activate { thread: ThreadMetadata },
     CancelRestore { thread_id: ThreadId },
     Import,
+    ConversationCenter,
     NewThread,
 }
 
@@ -995,6 +996,14 @@ impl ThreadsArchiveView {
                             .tooltip(Tooltip::text("Start New Agent Thread"))
                             .on_click(cx.listener(|_this, _, _, cx| {
                                 cx.emit(ThreadsArchiveViewEvent::NewThread);
+                            })),
+                    )
+                    .child(
+                        IconButton::new("conversation-center", IconName::HistoryRerun)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("AI 对话管理中心 · Conversation Center"))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(ThreadsArchiveViewEvent::ConversationCenter);
                             })),
                     )
                     .child(

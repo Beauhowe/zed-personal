@@ -21,7 +21,7 @@ impl Connection {
         let mut connection = Self {
             sqlite3: ptr::null_mut(),
             persistent,
-            write: RefCell::new(true),
+            write: RefCell::new(flags & SQLITE_OPEN_READONLY == 0),
             _sqlite: PhantomData,
         };
 
@@ -63,6 +63,11 @@ impl Connection {
     /// instead.
     pub fn open_file(uri: &str) -> Self {
         Self::open(uri, true).unwrap_or_else(|_| Self::open_memory(Some(uri)))
+    }
+
+    /// Open an existing database without creating a file or falling back to an empty database.
+    pub fn open_read_only(path: &str) -> Result<Self> {
+        Self::open_with_flags(path, true, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX)
     }
 
     pub fn open_memory(uri: Option<&str>) -> Self {

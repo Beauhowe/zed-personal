@@ -7858,6 +7858,41 @@ impl Sidebar {
             .map(|w| w.read(cx).workspace().clone())
     }
 
+    pub fn open_conversation_center(
+        workspace: &mut Workspace,
+        _: &agent_ui::OpenConversationCenter,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let sidebar = workspace
+            .multi_workspace()
+            .and_then(WeakEntity::upgrade)
+            .and_then(|multi| {
+                multi
+                    .read(cx)
+                    .sidebar()?
+                    .to_any()
+                    .downcast::<Sidebar>()
+                    .ok()
+            })
+            .map(|sidebar| sidebar.downgrade());
+        let handle = cx.weak_entity();
+        workspace.toggle_modal(window, cx, move |window, cx| {
+            agent_ui::ConversationCenter::new(
+                handle,
+                move |thread, window, cx| {
+                    if let Some(sidebar) = sidebar.as_ref().and_then(WeakEntity::upgrade) {
+                        sidebar.update(cx, |sidebar, cx| {
+                            sidebar.open_thread_from_archive(thread, window, cx);
+                        });
+                    }
+                },
+                window,
+                cx,
+            )
+        });
+    }
+
     fn show_thread_import_modal(
         &mut self,
         source: &'static str,
@@ -8063,6 +8098,18 @@ impl Sidebar {
                 }
                 ThreadsArchiveViewEvent::Import => {
                     this.show_thread_import_modal("thread_history", window, cx);
+                }
+                ThreadsArchiveViewEvent::ConversationCenter => {
+                    if let Some(workspace) = this.active_workspace(cx) {
+                        workspace.update(cx, |workspace, cx| {
+                            Self::open_conversation_center(
+                                workspace,
+                                &agent_ui::OpenConversationCenter,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
                 }
                 ThreadsArchiveViewEvent::NewThread => {
                     this.show_thread_list(window, cx);

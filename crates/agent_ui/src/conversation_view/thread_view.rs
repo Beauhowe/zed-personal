@@ -7084,7 +7084,7 @@ impl ThreadView {
                         Tooltip::with_meta(
                             "Scroll to the End to Send",
                             None,
-                            "Prompts from external links must be reviewed in full before sending.",
+                            "Prompts from external sources must be reviewed in full before sending.",
                             cx,
                         )
                     } else if is_editor_empty && !is_generating {
@@ -13916,9 +13916,9 @@ impl ThreadView {
             .severity(Severity::Warning)
             .title("Review Before Sending")
             .description(if self.external_source_prompt_needs_review {
-                "This prompt was pre-filled by an external link. Scroll to the end and read it carefully before you submit it to the model."
+                "This draft includes external content. Scroll to the end and read it carefully before sending."
             } else {
-                "This prompt was pre-filled by an external link. Read it carefully before you submit it to the model."
+                "This draft includes external content. Read it carefully before sending."
             })
             .dismiss_action(
                 IconButton::new("dismiss-external-source-prompt-warning", IconName::Close)

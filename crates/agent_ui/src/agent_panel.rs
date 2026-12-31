@@ -4546,8 +4546,32 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.new_draft_with_external_source_prompt(None, external_source_prompt, window, cx);
+    }
+
+    pub(crate) fn new_codex_draft(
+        &mut self,
+        prompt: ExternalSourcePrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_draft_with_external_source_prompt(
+            Some(Agent::from(AgentId::new(agent_servers::CODEX_ID))),
+            Some(prompt),
+            window,
+            cx,
+        );
+    }
+
+    fn new_draft_with_external_source_prompt(
+        &mut self,
+        agent: Option<Agent>,
+        external_source_prompt: Option<ExternalSourcePrompt>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.external_thread(
-            None,
+            agent,
             None,
             None,
             None,
@@ -8408,6 +8432,50 @@ mod tests {
              ConversationView is in LoadError; otherwise the bug survives a \
              restart because the KVP has been wiped"
         );
+    }
+
+    #[gpui::test]
+    async fn test_new_codex_draft_requires_review_and_preserves_previous_input(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        crate::test_support::open_draft_with_connection(
+            &panel,
+            StubAgentConnection::new(),
+            &mut cx,
+        );
+        let previous_id = active_thread_id(&panel, &cx);
+        crate::test_support::type_draft_prompt(&panel, "Keep this draft", &mut cx);
+        let codex = Agent::from(AgentId::new(agent_servers::CODEX_ID));
+        panel.update(&mut cx, |panel, cx| {
+            panel.connection_store.update(cx, |store, cx| {
+                store.restart_connection(
+                    codex.clone(),
+                    Rc::new(StubAgentServer::default_response()),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        let prompt = ExternalSourcePrompt::new("Review before sending").expect("non-empty prompt");
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.new_codex_draft(prompt, window, cx)
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.selected_agent, codex);
+            let view = panel.active_thread_view(cx).expect("Codex draft");
+            assert!(view.read(cx).external_source_prompt_needs_review);
+            assert_eq!(
+                view.read(cx).message_editor.read(cx).text(cx),
+                "Review before sending"
+            );
+            assert!(!panel.active_thread_has_messages(cx));
+            assert_eq!(
+                panel.editor_text(previous_id, cx).as_deref(),
+                Some("Keep this draft")
+            );
+        });
     }
 
     /// Extracts the text from a Text content block, panicking if it's not Text.

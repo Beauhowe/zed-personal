@@ -100,9 +100,11 @@ serde.workspace = true
 serde_json.workspace = true
 serde_json_lenient.workspace = true
 settings.workspace = true
+sha2.workspace = true
 streaming_diff.workspace = true
 task.workspace = true
 telemetry.workspace = true
+tempfile.workspace = true
 terminal.workspace = true
 terminal_view.workspace = true
 text.workspace = true
@@ -146,6 +148,5 @@ search = { workspace = true, features = ["test-support"] }
 semver.workspace = true
 shlex.workspace = true
 reqwest_client.workspace = true
-tempfile.workspace = true
 vim.workspace = true
 terminal = { workspace = true, features = ["test-support"] }

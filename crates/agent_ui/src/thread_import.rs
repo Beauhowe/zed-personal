@@ -791,6 +791,30 @@ fn fetch_sessions_for_agent(
     })
 }
 
+pub(crate) fn codex_history(
+    store: Entity<AgentConnectionStore>,
+    cx: &mut App,
+) -> Task<anyhow::Result<Vec<ThreadMetadata>>> {
+    // Only query the active local project's connection, never other remote workspaces.
+    let request = fetch_sessions_for_agent(
+        AgentId::new(agent_servers::CODEX_ID),
+        HashSet::default(),
+        vec![store],
+        cx,
+    );
+    cx.spawn(async move |_| {
+        let result = request.await;
+        match result.status {
+            AgentImportStatus::Ready { .. } => Ok(collect_importable_threads(
+                result.sessions_by_agent,
+                HashSet::default(),
+            )),
+            AgentImportStatus::Unsupported => anyhow::bail!("当前 Codex 连接不支持列出会话"),
+            _ => anyhow::bail!("读取 Codex 失败，请检查登录状态和外部 Agent 配置"),
+        }
+    })
+}
+
 async fn collect_all_sessions(
     agent_id: AgentId,
     remote_connection: Option<RemoteConnectionOptions>,

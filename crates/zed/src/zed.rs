@@ -903,6 +903,7 @@ async fn initialize_agent_panel(
                 .register_action(agent_ui::AgentPanel::toggle_focus)
                 .register_action(agent_ui::AgentPanel::focus)
                 .register_action(agent_ui::AgentPanel::toggle)
+                .register_action(Sidebar::open_conversation_center)
                 .register_action(agent_ui::InlineAssistant::inline_assist);
         }
     })?;
@@ -2392,6 +2393,11 @@ pub fn load_default_keymap(cx: &mut App) {
     cx.bind_keys(
         [
             KeyBinding::new("ctrl-alt-u", browser::NewTab, Some("Workspace")),
+            KeyBinding::new(
+                "ctrl-alt-m",
+                agent_ui::OpenConversationCenter,
+                Some("Workspace"),
+            ),
             KeyBinding::new("ctrl-l", browser::FocusAddress, Some("Browser")),
             KeyBinding::new("ctrl-t", browser::NewTab, Some("Browser")),
         ]
