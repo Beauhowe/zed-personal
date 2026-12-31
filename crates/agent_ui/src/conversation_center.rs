@@ -96,6 +96,15 @@ impl Entry {
     }
 }
 
+struct BackupStatus(Option<String>);
+impl gpui::Global for BackupStatus {}
+
+pub(crate) fn conversation_backup_status(error: Option<String>, cx: &mut App) {
+    if cx.try_global::<BackupStatus>().and_then(|s| s.0.as_ref()) != error.as_ref() {
+        cx.set_global(BackupStatus(error));
+    }
+}
+
 fn stable_history(profile: &Path) -> Result<Vec<ThreadMetadata>> {
     // The personal launcher and stable Zed have separate XDG data directories.
     ensure!(

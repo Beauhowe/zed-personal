@@ -107,6 +107,7 @@ const TOKEN_THRESHOLD: u64 = 250;
 
 pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 
+mod backup;
 pub(crate) mod elicitation;
 mod message_queue;
 mod subagent_card;
@@ -894,6 +895,7 @@ pub struct ConversationView {
     /// causes mermaid diagrams to re-render).
     last_theme_id: Option<String>,
     draft_prompt_persist_task: Option<Task<()>>,
+    backup_timer: Option<Task<()>>,
     /// Cache + worktree snapshot for resolving paths in markdown code spans.
     /// Shared with the child [`ThreadView`] when one is constructed.
     pub(crate) code_span_resolver: AgentCodeSpanResolver,
@@ -1197,7 +1199,14 @@ impl ConversationView {
             }
         }));
 
+        if backup::can_capture(&connection_key) {
+            subscriptions.push(cx.on_app_quit(|this, cx| {
+                this.flush_pending_backup(cx);
+                backup::finish_writes(cx)
+            }));
+        }
         cx.on_release(|this, cx| {
+            this.flush_pending_backup(cx);
             this.request_elicitation_form_states.clear();
             if let Some(connected) = this.as_connected() {
                 connected.release_sessions(cx).detach_and_log_err(cx);
@@ -1244,6 +1253,7 @@ impl ConversationView {
             loading_status: None,
             last_theme_id: Some(cx.theme().id.clone()),
             draft_prompt_persist_task: None,
+            backup_timer: None,
             code_span_resolver,
             request_elicitation_form_states: HashMap::default(),
             _subscriptions: subscriptions,
@@ -1252,6 +1262,7 @@ impl ConversationView {
     }
 
     fn set_server_state(&mut self, state: ServerState, cx: &mut Context<Self>) {
+        self.flush_pending_backup(cx);
         if matches!(&state, ServerState::LoadError { .. })
             && let Some(view) = self.root_thread_view()
             && let Some(recovery) = view.read(cx).snapshot_recovery(cx)
@@ -1280,6 +1291,7 @@ impl ConversationView {
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
         if matches!(&self.server_state, ServerState::Connected(_)) {
             cx.emit(RootThreadUpdated);
+            self.save_backup(cx);
         }
         cx.notify();
     }
@@ -2168,6 +2180,9 @@ impl ConversationView {
             return;
         };
         let is_subagent = thread.read(cx).parent_session_id().is_some();
+        if !is_subagent && self.root_session_id.as_ref() == Some(&session_id) {
+            self.handle_backup_event(thread, event, cx);
+        }
         if !is_subagent && affects_thread_metadata(event) {
             cx.emit(RootThreadUpdated);
         }
@@ -11128,6 +11143,55 @@ pub(crate) mod tests {
             .expect("prompt should succeed");
         cx.run_until_parked();
         (conversation_view, cx)
+    }
+
+    #[gpui::test]
+    async fn test_backup_excludes_thoughts_attachments_tools_private_blocks_and_drafts(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::conversation_backup::{Message, Role};
+
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let attachment = acp_v1::ContentBlock::Resource(acp_v1::EmbeddedResource::new(
+            acp_v1::EmbeddedResourceResource::TextResourceContents(
+                acp_v1::TextResourceContents::new("file content", "memory://attachment"),
+            ),
+        ));
+        connection.set_next_prompt_updates(vec![
+            acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new("thought".into())),
+            acp_v1::SessionUpdate::ToolCall(acp_v1::ToolCall::new("test-tool", "tool title")),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(attachment)),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new("Hello ".into())),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                acp_v1::ContentBlock::Text(acp_v1::TextContent::new("private").annotations(
+                    acp_v1::Annotations::new().audience(vec![acp_v1::Role::Assistant]),
+                )),
+            )),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new("world".into())),
+        ]);
+        let (view, cx) = setup_full_size_conversation_and_send(connection, "Question", cx).await;
+        let thread = view.read_with(cx, |view, cx| view.root_thread(cx).expect("root thread"));
+        thread.update(cx, |thread, cx| {
+            thread.set_draft_prompt(Some(vec!["unsent draft".into()]), cx);
+            let mut hidden = acp_v2::TextContent::new("hidden");
+            hidden.meta = Some(acp_v2::Meta::from_iter([("hidden".into(), json!(true))]));
+            thread.push_assistant_content_block(acp_v2::ContentBlock::Text(hidden), false, cx);
+            thread.push_assistant_content_block_with_indent("subagent".into(), false, true, cx);
+            assert_eq!(
+                backup::visible_messages(thread.entries()),
+                vec![
+                    Message {
+                        role: Role::User,
+                        text: "Question".into()
+                    },
+                    Message {
+                        role: Role::Assistant,
+                        text: "Hello world".into()
+                    },
+                ]
+            );
+        });
     }
 
     #[gpui::test]
