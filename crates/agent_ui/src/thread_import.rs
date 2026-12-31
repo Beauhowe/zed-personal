@@ -799,6 +799,7 @@ async fn collect_all_sessions(
 ) -> anyhow::Result<SessionByAgent> {
     let mut sessions = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut seen = HashSet::default();
     loop {
         let request = AgentSessionListRequest {
             cursor: cursor.clone(),
@@ -808,7 +809,7 @@ async fn collect_all_sessions(
         let response = task.await?;
         sessions.extend(response.sessions);
         match response.next_cursor {
-            Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
+            Some(next) if seen.insert(next.clone()) => cursor = Some(next),
             _ => break,
         }
     }
@@ -838,10 +839,13 @@ fn count_importable_threads_by_agent(
             .entry(sessions_for_agent.agent_id.clone())
             .or_insert_with(|| existing_sessions.clone());
         for session in &sessions_for_agent.sessions {
-            if !seen_sessions.insert(session.session_id.clone()) {
-                continue;
-            }
-            if session.work_dirs.is_some() {
+            if !session.session_id.0.trim().is_empty()
+                && session
+                    .work_dirs
+                    .as_ref()
+                    .is_some_and(|paths| !paths.is_empty())
+                && seen_sessions.insert(session.session_id.clone())
+            {
                 *counts_by_agent
                     .entry(sessions_for_agent.agent_id.clone())
                     .or_insert(0) += 1;
@@ -864,12 +868,15 @@ fn collect_importable_threads(
     } in sessions_by_agent
     {
         for session in sessions {
+            if session.session_id.0.trim().is_empty() {
+                continue;
+            }
+            let Some(folder_paths) = session.work_dirs.filter(|paths| !paths.is_empty()) else {
+                continue;
+            };
             if !existing_sessions.insert(session.session_id.clone()) {
                 continue;
             }
-            let Some(folder_paths) = session.work_dirs else {
-                continue;
-            };
             to_insert.push(ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(session.session_id),
@@ -1008,6 +1015,34 @@ mod tests {
             created_at,
             meta: None,
         }
+    }
+
+    #[test]
+    fn test_invalid_sessions_do_not_hide_later_valid_duplicates() {
+        let agent_id = AgentId::new("agent-a");
+        let paths = PathList::new(&[Path::new("/project")]);
+        let sessions = vec![SessionByAgent {
+            agent_id: agent_id.clone(),
+            remote_connection: None,
+            sessions: vec![
+                make_session("saved", Some("Missing folder"), None, None, None),
+                make_session(
+                    "saved",
+                    Some("Empty folder list"),
+                    Some(PathList::default()),
+                    None,
+                    None,
+                ),
+                make_session("empty", None, Some(PathList::default()), None, None),
+                make_session("  ", None, Some(paths.clone()), None, None),
+                make_session("saved", Some("Recovered"), Some(paths), None, None),
+            ],
+        }];
+        let counts = count_importable_threads_by_agent(&sessions, &HashSet::default());
+        assert_eq!(counts.get(&agent_id), Some(&1));
+        let imported = collect_importable_threads(sessions, HashSet::default());
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].display_title(), "Recovered");
     }
 
     #[test]
