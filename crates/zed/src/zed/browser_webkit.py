@@ -433,6 +433,15 @@ class ChildWindow:
     def focus_x11(self, take):
         if self.parent_id is None or not self.window.get_visible():
             return
+        # X11 can deliver keys to a child under the pointer even with focus on
+        # its parent. Stop selecting those events until the user returns here.
+        surface = self.window.get_window()
+        events = surface.get_events()
+        keys = Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.KEY_RELEASE_MASK
+        desired = events | keys if take else events & ~keys
+        if desired != events:
+            surface.set_events(Gdk.EventMask(desired))
+            self.display.flush()
         current, revert = ctypes.c_ulong(), ctypes.c_int()
         self.xlib.XGetInputFocus(self.connection, ctypes.byref(current), ctypes.byref(revert))
         source, target = (self.parent_id, self.child_id) if take else (self.child_id, self.parent_id)
