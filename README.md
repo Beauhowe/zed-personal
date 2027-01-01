@@ -54,6 +54,7 @@
 | `Ctrl+H` | 打开浏览历史，管理网站数据 |
 | `Ctrl+S` | 请求下载当前 HTTP(S) 地址的原始文件 |
 | `Ctrl+Shift+A` | 将网页选文放入 Codex 草稿 |
+| `Ctrl+Alt+P` | 在本地 PDF 预览和论文工作台间切换 |
 | `Ctrl+R`、`Ctrl+Shift+R` | 刷新、忽略缓存刷新 |
 | `Ctrl++`、`Ctrl+-`、`Ctrl+0` | 放大、缩小、恢复原始大小 |
 | `Ctrl+T`、`Ctrl+W` | 新建、关闭浏览器标签 |
@@ -75,7 +76,41 @@
 
 ### 选中文字问 Codex
 
-在未共享的本地项目中配置 Codex 后，用鼠标选中网页正文，点工具栏的 **AI** 或按 `Ctrl+Shift+A`。个人版会新建待审核草稿，默认请求用中文解释选文、梳理要点和术语。草稿引用所选文字和来源网址，去掉网址的查询参数和片段，需手动确认发送。选文最多 12,000 个字符，表单、嵌入框和本地 PDF 不在支持范围内。
+在未共享的本地项目中配置 Codex 后，用鼠标选中网页正文，点工具栏的 **AI** 或按 `Ctrl+Shift+A`。个人版会新建待审核草稿，默认请求用中文解释选文、梳理要点和术语。草稿引用所选文字和来源网址，去掉网址的查询参数和片段，需手动确认发送。选文最多 12,000 个字符，表单和嵌入框不支持此操作。本地 PDF 请先切换到论文工作台。
+
+## 论文阅读工作台
+
+通过 `zed-personal` 启动，按 `Ctrl+Alt+U` 新建浏览器标签。按 `Ctrl+L` 输入本地 PDF 的绝对路径并回车。加载后点地址栏右侧的 **论文**，或按 `Ctrl+Alt+P`。在线论文请先下载到本地。点 **返回** 可回到普通 PDF 预览。
+
+| 阅读操作 | 用法 |
+| --- | --- |
+| 翻页与缩放 | 输入页码后回车，或按 `Page Up` / `Page Down`。按 `Ctrl++`、`Ctrl+-` 缩放，`Ctrl+0` 适合宽度。 |
+| 选文和翻译 | 单击选词，拖选一段或双击选取文字块，`Ctrl+C` 复制，`Esc` 取消。点 **选文翻译** 或 **整页双语**，在右侧对照原文与中文译文。可拖动分隔线调节宽度。 |
+| 高亮与批注 | 选文后点 **高亮** 立即保存，或点 **批注** 填写说明并按 `Ctrl+S`。在右侧 **批注** 列表中点击标记可跳到原页和选区。点 **×** 再确认即可删除。 |
+| 整篇笔记 | 点 **笔记** 输入多行文字，按 `Ctrl+S` 保存。重要内容请在退出前保存。在两个标签同时编辑时，若收到冲突提示，先复制未保存的内容，再点 **重新读取** 核对。 |
+| 选文问 AI | 在未共享的本地项目中配置 Codex，选文后点 **问 AI** 或按 `Ctrl+Shift+A`。新草稿引用页码和选文，不附加文件名、路径或其他页。核对后手动发送。 |
+
+### 本机存储与限制
+
+工作台只读打开不超过 256 MiB 的本地 PDF。阅读页码、标记的引文、批注和笔记以明文保存在个人版数据目录的 `browser/library.sqlite3`，按文件内容的 SHA-256 识别。改名、移动或复制相同文件后，重新进入工作台会显示原来的记录。PDF 内容变化会生成独立记录。译文不会写入数据库。清空网页历史不会删除论文记录。
+
+文字选择依赖 PDF 的文字层。扫描件需要先做 OCR。多栏、表格或公式的阅读顺序可能有误。单次翻译上限 24,000 字符，高亮、批注引文和 AI 选文上限 12,000 字符，单条批注上限 8,192 字符，整篇笔记上限 65,536 字符。
+
+### 安装离线英译中
+
+工作台使用 Poppler 解析 PDF。解析和翻译分别在无网络的 Bubblewrap 沙箱中运行。Ubuntu 24.04 可先安装下列依赖。只使用高亮、批注、笔记或 AI 草稿时，可跳过模型安装。
+
+```sh
+sudo apt install poppler-utils bubblewrap util-linux
+```
+
+模型安装脚本适用于 Linux x86_64、系统 CPython 3.12 和 [uv](https://docs.astral.sh/uv/)。在源码根目录执行一次，安装时需要联网，下载约 115 MiB，安装后约占 240 MiB。
+
+```sh
+./script/setup-paper-translator
+```
+
+脚本校验安装包和模型的 SHA-256，将依赖和数据放入个人版数据目录下的 `paper-translator/`，不会覆盖已有安装。使用 Argos Open Tech 打包的 [OPUS-MT 英译中 1.9](https://github.com/argosopentech/argospm-index/blob/main/index.json)，作者为 Jörg Tiedemann 和 Santhosh Thottingal，原模型采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。安装时保留模型自带的 README。译文仅供辅助阅读，请对照原文核实专业术语、公式和数据。
 
 ## 编译和运行
 
@@ -89,10 +124,10 @@ cargo build --locked -p zed --bin zed
 
 启动脚本使用 `$XDG_DATA_HOME/zed-personal`（默认 `~/.local/share/zed-personal`），配置在该目录的 `config/settings.json`。可以和稳定版并存。脚本使用 X11，在 Wayland 桌面上需要 XWayland。开发版从本地构建目录运行，更新后需重新编译。
 
-[Rust 端](crates/zed/src/zed/browser.rs) 将浏览器注册为工作区标签，控制显示区域和焦点。[WebKitGTK 端](crates/zed/src/zed/browser_webkit.py) 运行在单独进程中，通过标准输入输出与 Zed 通信。Python 源码编译时嵌入二进制，修改后也需要重新构建。[下载逻辑](crates/zed/src/zed/browser_downloads.py) 和浏览器数据处理可以脱离图形环境单独测试。
+[Rust 端](crates/zed/src/zed/browser.rs) 将浏览器注册为工作区标签，控制显示区域和焦点。[WebKitGTK 端](crates/zed/src/zed/browser_webkit.py) 运行在单独进程中，通过标准输入输出与 Zed 通信。Python 源码编译时嵌入二进制，修改后也需要重新构建。[下载逻辑](crates/zed/src/zed/browser_downloads.py)、[论文阅读](crates/zed/src/zed/browser_paper.py)、[翻译流程](crates/zed/src/zed/paper_translate.py) 和浏览器数据处理可以脱离图形环境单独测试。
 
 ```sh
-python3 -B -m unittest discover -s crates/zed/src/zed -p 'test_browser*.py' -v
+python3 -B -m unittest discover -s crates/zed/src/zed -p 'test_*.py' -v
 ```
 
 ---
