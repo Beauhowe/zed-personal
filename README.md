@@ -3,7 +3,7 @@
 
 # Zed Personal
 
-基于 [Zed v1.33.0](https://github.com/zed-industries/zed/tree/v1.33.0) 的 Linux 个人版，支持管理 AI 对话、阅读网页和 PDF。个人版版本号和上游版本号分开维护。详见[更新日志](CHANGELOG.md)。
+基于 [Zed v1.33.0](https://github.com/zed-industries/zed/tree/v1.33.0) 的 Linux 个人版，支持管理 AI 对话、浏览网页、检索本地论文和阅读 PDF。个人版版本号和上游版本号分开维护。详见[更新日志](CHANGELOG.md)。
 
 ## AI 对话管理中心
 
@@ -78,6 +78,26 @@
 
 在未共享的本地项目中配置 Codex 后，用鼠标选中网页正文，点工具栏的 **AI** 或按 `Ctrl+Shift+A`。个人版会新建待审核草稿，默认请求用中文解释选文、梳理要点和术语。草稿引用所选文字和来源网址，去掉网址的查询参数和片段，需手动确认发送。选文最多 12,000 个字符，表单和嵌入框不支持此操作。本地 PDF 请先切换到论文工作台。
 
+## 论文知识库
+
+通过 `zed-personal` 启动，在编辑器或内嵌浏览器按 `Ctrl+Alt+K`，也可以选择 **File → Paper Library**。AI 对话输入框有同名快捷键，在那里请使用菜单。首次使用时，点 **选文件** 多选本地 PDF，或点 **选目录** 递归导入。也可以按 `Ctrl+L` 粘贴一个文件或目录的绝对路径并回车。从已打开的本地 PDF 进入论文库会预填路径，确认导入后才会建立索引。
+
+| 想做的事 | 操作 |
+| --- | --- |
+| 找一段原文 | 按 `Ctrl+F`，输入连续关键词，回车打开命中页。支持中英文，忽略大小写和多余空白。每篇显示一条结果，优先显示首个正文命中页，也搜索批注、高亮、笔记、文件名、标题、作者、年份、DOI、分类与标签。 |
+| 整理待读论文 | 选中一篇，设置 **未读 / 在读 / 已读**、收藏、分类和逗号分隔的标签，按 `Ctrl+S` 保存。可组合筛选。打开未读论文后自动改为在读，列表优先显示最近阅读的论文。 |
+| 校对信息 | 展开 **编辑标题、作者、年份和 DOI**。没有标题时使用文件名，年份初值取自 PDF 创建日期，DOI 从元数据或首页提取。请核实正式发表信息。 |
+| 回顾笔记 | 选择 **有笔记或标记** 筛选论文。在右侧查看单篇的整篇笔记和标记列表，点击标记跳到原页。阅读时按 `Ctrl+Alt+K` 回到论文库。 |
+| 导出 Markdown | 点 **导出 MD**，再点 **复制导出路径**。文件含论文信息、笔记和分页面的引文、批注，不含整篇正文或本地路径。默认写入 `~/.local/share/zed-personal/paper-exports/`，同名文件自动编号。 |
+| 比较论文 | 勾选 1 至 5 篇，点 **预览提问**。每篇取勾选时的命中页或首个有文字的页面，最多 2,000 字符。可选择论文序号和页码，点 **换用该页**，再修改问题。点 **生成 Codex 草稿** 后核对并手动发送。需要在未共享的本地项目配置 Codex。 |
+
+### 本地索引与原件
+
+- 文件内容相同的 PDF 共用一条记录，沿用 v0.6 的阅读进度、高亮、批注和笔记。原件移动后再导入即可更新路径，手工校对的信息会保留。内容变化后请重新导入，新版本单独建档。没有自动监控目录变化。
+- **移出库** 需要二次确认，移除本地索引、分类和标签，保留 PDF 原件、阅读进度、笔记、标记及已导出的 Markdown。移除后重新导入相同原件可以再次关联笔记。
+- 导入只处理显式选择的位置，跳过目录中的符号链接。单批最多 200 个 PDF、20,000 个目录项，单篇最多 256 MiB、1,000 页、8 MiB 提取文本。取消时保留已完成的记录。缺少文字层的 PDF 可以归类和记笔记，需要先做 OCR 才能搜索正文或摘取文字。
+- 本地绝对路径、逐页正文和论文信息以明文存储在个人版数据目录的 `browser/library.sqlite3`，遵循 `XDG_DATA_HOME`。索引和检索均在本机完成。跨论文草稿仅使用问题、预览中的标题、页码和摘录。发送前请检查引文是否含有敏感信息。
+
 ## 论文阅读工作台
 
 通过 `zed-personal` 启动，按 `Ctrl+Alt+U` 新建浏览器标签。按 `Ctrl+L` 输入本地 PDF 的绝对路径并回车。加载后点地址栏右侧的 **论文**，或按 `Ctrl+Alt+P`。在线论文请先下载到本地。点 **返回** 可回到普通 PDF 预览。
@@ -124,7 +144,7 @@ cargo build --locked -p zed --bin zed
 
 启动脚本使用 `$XDG_DATA_HOME/zed-personal`（默认 `~/.local/share/zed-personal`），配置在该目录的 `config/settings.json`。可以和稳定版并存。脚本使用 X11，在 Wayland 桌面上需要 XWayland。开发版从本地构建目录运行，更新后需重新编译。
 
-[Rust 端](crates/zed/src/zed/browser.rs) 将浏览器注册为工作区标签，控制显示区域和焦点。[WebKitGTK 端](crates/zed/src/zed/browser_webkit.py) 运行在单独进程中，通过标准输入输出与 Zed 通信。Python 源码编译时嵌入二进制，修改后也需要重新构建。[下载逻辑](crates/zed/src/zed/browser_downloads.py)、[论文阅读](crates/zed/src/zed/browser_paper.py)、[翻译流程](crates/zed/src/zed/paper_translate.py) 和浏览器数据处理可以脱离图形环境单独测试。
+[Rust 端](crates/zed/src/zed/browser.rs) 将浏览器注册为工作区标签，控制显示区域和焦点。[WebKitGTK 端](crates/zed/src/zed/browser_webkit.py) 运行在单独进程中，通过标准输入输出与 Zed 通信。Python 源码编译时嵌入二进制，修改后也需要重新构建。[下载逻辑](crates/zed/src/zed/browser_downloads.py)、[论文索引](crates/zed/src/zed/paper_index.py)、[论文库数据](crates/zed/src/zed/paper_catalog.py)、[论文阅读](crates/zed/src/zed/browser_paper.py)、[翻译流程](crates/zed/src/zed/paper_translate.py) 和浏览器数据处理可以脱离图形环境单独测试。
 
 ```sh
 python3 -B -m unittest discover -s crates/zed/src/zed -p 'test_*.py' -v
