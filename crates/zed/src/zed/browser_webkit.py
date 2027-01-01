@@ -42,7 +42,8 @@ kbd { background:#363f4d; border:1px solid #495565; border-radius:5px;
 <kbd>Ctrl Shift O</kbd>打开书签
 <kbd>Ctrl H</kbd>查看历史与管理网站数据
 <kbd>Ctrl S</kbd>下载当前网址的原始文件
-<kbd>Ctrl Shift A</kbd>将网页选文放入 Codex 草稿
+<kbd>Ctrl Alt P</kbd>打开本地 PDF 的论文工作台
+<kbd>Ctrl Shift A</kbd>将选文放入 Codex 草稿
 <kbd>F6</kbd>返回编辑器</section></main>"""
 
 STYLE = b"""
@@ -65,6 +66,15 @@ label.heading { font-weight:600; color:#98c6ff; }
 label.detail { color:#9daec4; font-size:12px; }
 button.confirm { color:#ffba94; background:#493a39; }
 button.ask { color:#a6caff; font-weight:bold; }
+box.paper notebook, box.paper notebook stack { background:#222731; border:0; }
+box.paper notebook header { background:#292f3b; border:0; }
+box.paper notebook tab { padding:2px 5px; }
+box.paper textview text { background:#191f29; color:#e2e7ee; caret-color:#99c4ff; }
+box.paper textview text selection { background:#35537c; color:white; }
+box.paper button { padding:0 3px; }
+box.paper button.accent { background:#334764; color:#d5e9ff; }
+box.paper button.accent:hover { background:#405b80; }
+box.paper separator { background:#424959; min-width:4px; }
 """
 
 
@@ -288,6 +298,8 @@ class LibraryView:
         if self.box.get_visible() and self.history == history:
             self.hide()
             return
+        if not self.browser.leave_paper():
+            return
         self.browser.hide_find()
         self.history = history
         self.heading.set_text("浏览历史" if history else "我的书签")
@@ -448,6 +460,8 @@ class Browser:
         self.window.connect("key-press-event", self.key)
         self.window.connect("delete-event", lambda *_: self.send("close") or True)
         self.pdf_uri = None
+        self.local_pdfs = set()
+        self.paper = None
         self.notice_timer = None
         self.editing = False
         self.last_title = None
@@ -470,6 +484,7 @@ class Browser:
         self.find = self.view.get_find_controller()
 
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.layout = layout
         self.window.add(layout)
         toolbar = Gtk.Box(spacing=2)
         toolbar.get_style_context().add_class("toolbar")
@@ -482,6 +497,12 @@ class Browser:
         self.address.connect("changed", self.edited)
         self.address.connect("focus-out-event", self.restore_address)
         toolbar.pack_start(self.address, True, True, 0)
+        self.paper_button = Gtk.Button(label=" 论文 ")
+        self.paper_button.get_style_context().add_class("ask")
+        self.paper_button.set_tooltip_text("切换本地论文工作台  Ctrl+Alt+P")
+        self.paper_button.set_no_show_all(True)
+        self.paper_button.connect("clicked", lambda _: self.toggle_paper())
+        toolbar.add(self.paper_button)
         self.star = self.button(toolbar, "non-starred", "收藏网页  Ctrl+D", self.bookmark)
         self.button(toolbar, "user-bookmarks", "我的书签  Ctrl+Shift+O", lambda: self.library.show(False))
         self.button(toolbar, "document-open-recent", "历史和网站数据  Ctrl+H", lambda: self.library.show(True))
@@ -578,6 +599,9 @@ class Browser:
             self.message("无法保存书签。")
 
     def ask(self):
+        if self.paper:
+            self.paper.ask()
+            return
         url = self.view.get_uri()
         if self.library.box.get_visible() or not web_url(url):
             self.message("请在 HTTP 或 HTTPS 网页中选中文字。")
@@ -614,6 +638,8 @@ class Browser:
             self.send("ask", text=text.strip(), source=source)
 
     def close(self):
+        if self.paper:
+            self.paper.close(force=True)
         self.closed = True
         self.downloads.close()
         if self.notice_timer:
@@ -637,6 +663,7 @@ class Browser:
             url = decision.get_navigation_action().get_request().get_uri()
             # A file navigation needs a single-use grant from the address bar.
             if url == self.pdf_uri:
+                self.local_pdfs.add(url)
                 self.pdf_uri = None
             elif url != "about:blank" and not web_url(url):
                 decision.ignore()
@@ -678,6 +705,7 @@ class Browser:
         self.uri()
 
     def uri(self, *_):
+        self.paper_button.set_visible(self.pdf_path() is not None)
         self.update_star()
         if not self.editing:
             url = self.view.get_uri() or ""
@@ -695,12 +723,16 @@ class Browser:
         self.back.set_sensitive(self.view.can_go_back())
         self.forward.set_sensitive(self.view.can_go_forward())
         if event == WebKit2.LoadEvent.STARTED:
+            if not self.leave_paper():
+                self.view.stop_loading()
+                return
             self.navigation += 1
             self.loaded = False
             self.visit = None
         elif event == WebKit2.LoadEvent.COMMITTED:
             self.loaded = True
         elif not busy:
+            self.paper_button.set_visible(self.pdf_path() is not None)
             self.title()
             self.update_star()
             if self.loaded:
@@ -732,7 +764,44 @@ class Browser:
         self.pdf_uri = path.as_uri()
         return True
 
+    def pdf_path(self):
+        uri = (self.view.get_uri() or "").split("#", 1)[0]
+        if uri in self.local_pdfs:
+            return Path(unquote(urlsplit(uri).path))
+        return None
+
+    def leave_paper(self):
+        if self.paper:
+            if not self.paper.close():
+                return False
+            self.paper = None
+            self.paper_button.set_label(" 论文 ")
+            self.view.show()
+            self.view.grab_focus()
+        return True
+
+    def toggle_paper(self):
+        if self.paper:
+            self.leave_paper()
+            return
+        path = self.pdf_path()
+        if not path or not self.loaded or self.view.is_loading():
+            self.message("请先在地址栏输入本地 PDF 绝对路径，待加载完成后打开论文工作台。")
+            return
+        if not self.host.root:
+            self.message("请通过 zed-personal 启动，以便在本地保存笔记和批注。")
+            return
+        if self.library.box.get_visible():
+            self.library.hide()
+        self.hide_find()
+        self.view.hide()
+        self.paper_button.set_label(" 预览 ")
+        self.paper = PaperDesk(self, path)
+        self.paper.start()
+
     def history(self, offset):
+        if not self.leave_paper():
+            return
         if self.library.box.get_visible():
             self.library.hide()
             return
@@ -743,6 +812,8 @@ class Browser:
                 self.view.go_to_back_forward_list_item(item)
 
     def reload(self, bypass=None):
+        if not self.leave_paper():
+            return
         if bypass is None and self.view.is_loading():
             self.view.stop_loading()
             return
@@ -768,6 +839,8 @@ class Browser:
         self.navigate(url)
 
     def navigate(self, url):
+        if not self.leave_paper():
+            return
         if self.library.box.get_visible():
             self.library.hide()
         self.editing = False
@@ -781,6 +854,9 @@ class Browser:
         self.address.select_region(-1, 0)
 
     def show_find(self):
+        if self.paper:
+            self.message("请返回 PDF 预览使用查找。")
+            return
         if self.library.box.get_visible():
             self.library.filter.grab_focus()
             self.library.filter.select_region(0, -1)
@@ -809,7 +885,11 @@ class Browser:
         control = event.state & Gdk.ModifierType.CONTROL_MASK
         alt = event.state & Gdk.ModifierType.MOD1_MASK
         shift = event.state & Gdk.ModifierType.SHIFT_MASK
-        if key == Gdk.KEY_F6:
+        if control and alt and key == Gdk.KEY_p:
+            self.toggle_paper()
+        elif self.paper and self.paper.key(key, control, shift, alt):
+            return True
+        elif key == Gdk.KEY_F6:
             self.child.focus_x11(False)
         elif key == Gdk.KEY_Escape:
             if self.library.box.get_visible():
@@ -952,7 +1032,7 @@ class BrowserHost:
 
 
 def main():
-    global output, Gdk, GdkX11, GLib, Gtk, Pango, WebKit2
+    global output, Gdk, GdkPixbuf, GdkX11, GLib, Gtk, Pango, WebKit2
     os.umask(0o077)
     # Keep WebKit and its descendants' diagnostics out of the protocol.
     output = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
@@ -966,7 +1046,7 @@ def main():
         gi.require_version("Gdk", "3.0")
         gi.require_version("GdkX11", "3.0")
         gi.require_version("WebKit2", "4.1")
-        from gi.repository import Gdk, GdkX11, GLib, Gtk, Pango, WebKit2
+        from gi.repository import Gdk, GdkPixbuf, GdkX11, GLib, Gtk, Pango, WebKit2
     except (ImportError, ValueError) as error:
         send(0, "error", message=f"需要安装 GTK 3 和 WebKit2 4.1 的 Python GI 支持。{error}")
         return 1

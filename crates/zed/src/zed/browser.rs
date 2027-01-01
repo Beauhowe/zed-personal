@@ -53,15 +53,32 @@ enum Command {
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Event {
-    Title { title: String },
+    Title {
+        title: String,
+    },
     Focus,
-    New { url: String },
+    New {
+        url: String,
+    },
     Close,
     Next,
     Previous,
     Palette,
-    Ask { text: String, source: String },
-    Error { message: String },
+    Ask {
+        text: String,
+        #[serde(flatten)]
+        selection: Selection,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Selection {
+    Web { source: String },
+    Paper { page: u32 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -341,13 +358,13 @@ impl Browser {
                     }
                 });
             }
-            Event::Ask { text, source } => {
+            Event::Ask { text, selection } => {
                 let surface = self.surface.clone();
                 window.defer(cx, move |window, cx| {
                     if surface.placement.get().is_none() {
                         return;
                     }
-                    if let Err(error) = ask_codex(&text, &source, window, cx) {
+                    if let Err(error) = ask_codex(&text, selection, window, cx) {
                         surface.send(Command::Notice {
                             text: error.to_string(),
                         });
@@ -371,14 +388,15 @@ impl Browser {
     }
 }
 
-fn ask_codex(text: &str, source: &str, window: &mut Window, cx: &mut App) -> Result<()> {
+fn ask_codex(text: &str, selection: Selection, window: &mut Window, cx: &mut App) -> Result<()> {
     let workspace = Workspace::for_window(window, cx).context("当前工作区已关闭。")?;
     let panel = workspace
         .read(cx)
         .panel::<AgentPanel>(cx)
         .context("请先启用 Agent 面板。")?;
-    panel.update(cx, |panel, cx| {
-        panel.new_browser_draft(text, source, window, cx)
+    panel.update(cx, |panel, cx| match selection {
+        Selection::Web { source } => panel.new_browser_draft(text, &source, window, cx),
+        Selection::Paper { page } => panel.new_paper_draft(text, page, window, cx),
     })?;
     workspace.update(cx, |workspace, cx| {
         workspace.focus_panel::<AgentPanel>(window, cx);
@@ -401,10 +419,13 @@ async fn run_browser(
             concat!(
                 include_str!("browser_downloads.py"),
                 "\n",
+                include_str!("browser_paper.py"),
+                "\n",
                 include_str!("browser_webkit.py")
             ),
         ])
         .arg(paths::data_dir())
+        .arg(include_str!("paper_translate.py"))
         .current_dir("/")
         .env("GDK_BACKEND", "x11")
         .stdin(Stdio::piped())

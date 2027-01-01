@@ -24,6 +24,17 @@ class AddressTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(address_url(text), expected)
 
+    def test_paper_view_requires_a_previously_granted_local_pdf(self):
+        browser = web.Browser.__new__(web.Browser)
+        browser.view = Mock()
+        local = Path("/tmp/tests/a # 文档.pdf")
+        browser.local_pdfs = {local.as_uri()}
+        for uri in (None, "file:///tmp/other.pdf", "about:blank", "https://example.org/a.pdf"):
+            browser.view.get_uri.return_value = uri
+            self.assertIsNone(browser.pdf_path())
+        browser.view.get_uri.return_value = local.as_uri() + "#page=2"
+        self.assertEqual(browser.pdf_path(), local)
+
     def test_query_encoding(self):
         query = "论文 C++ & Rust"
         parts = urlsplit(address_url(query))
