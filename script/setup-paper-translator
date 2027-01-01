@@ -1,0 +1,101 @@
+#!/usr/bin/python3 -I
+"""Install the local English → Chinese CPU model for Zed Personal, without sudo."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.request import Request, urlopen
+from zipfile import ZipFile
+
+# https://github.com/argosopentech/argospm-index/blob/main/index.json
+# OPUS-MT by Jörg Tiedemann and Santhosh Thottingal, packaged by Argos Open Tech.
+# https://community.libretranslate.com/t/model-licenses-for-argos-translate/2442
+# https://creativecommons.org/licenses/by/4.0/ — retain the model's README.
+PACKAGE = "translate-en_zh-1_9"
+URL = f"https://argos-net.com/v1/{PACKAGE}.argosmodel"
+SIZE = 70_743_021
+SHA256 = "433e7c4f034d87fbe2353161e05f18646d7999452f801a4e1f0378522b9850ab"
+WHEELS = """\
+ctranslate2==4.9.5 --hash=sha256:4eb1a7495b500eb450e24221ca7b63dfc84a37c7591f325e548ea798e7d8f90c
+sentencepiece==0.2.3 --hash=sha256:cc3189b79c1ffda767f71b04238c27ac746f3b7abc263eab9a41c4cf46aee49e
+numpy==2.6.0 --hash=sha256:9c1737987e8ec612b39a357447e3a6a4d5dbb385b05aa234ea913b2dacd3ecf4
+pyyaml==6.0.5 --hash=sha256:16aa9de7f6e3f71936a4bd131b00fe968a35c5964ae7a2af6395c69686860426
+"""
+
+
+def install_model(root, archive):
+    if archive:
+        source = archive.open("rb")
+    else:
+        print(f"正在下载 OPUS-MT 英译中模型（CC BY 4.0） {URL}", flush=True)
+        source = urlopen(Request(URL, headers={"User-Agent": "zed-personal-paper-translator/0.6"}),
+                         timeout=60)
+    with source, tempfile.TemporaryFile(dir=root) as package:
+        digest = hashlib.sha256()
+        while chunk := source.read(1024 * 1024):
+            if package.tell() + len(chunk) > SIZE:
+                raise ValueError("模型包超过预期大小。")
+            digest.update(chunk)
+            package.write(chunk)
+        if package.tell() != SIZE or digest.hexdigest() != SHA256:
+            raise ValueError("模型包不完整或 SHA-256 不匹配。")
+        # Only fixed data files are needed. Never extract archive-supplied paths
+        # or load the bundled Stanza/PyTorch tokenizer.
+        (root / "model").mkdir()
+        with ZipFile(package) as bundle:
+            for name in ("README.md", "metadata.json", "sentencepiece.model",
+                         "model/config.json", "model/shared_vocabulary.json", "model/model.bin"):
+                with bundle.open(f"{PACKAGE}/{name}") as src, (root / name).open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", type=Path, help="已下载的 translate-en_zh-1_9.argosmodel")
+    args = parser.parse_args()
+    if (sys.version_info[:2] != (3, 12) or platform.machine() != "x86_64"
+            or sys.platform != "linux" or sys.implementation.name != "cpython"):
+        parser.error("当前固定的依赖包适用于 Linux x86_64 的 CPython 3.12。")
+    if not shutil.which("uv"):
+        parser.error("请先安装 uv（https://docs.astral.sh/uv/）。")
+    os.umask(0o077)
+    profile = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "zed-personal"
+    if not profile.is_absolute():
+        parser.error("XDG_DATA_HOME 必须是绝对路径。")
+    destination = profile / "paper-translator"
+    if os.path.lexists(destination):
+        parser.error(f"{destination} 已存在。如需重装，请先将它移走。")
+    profile.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=profile, prefix=".translator-") as temporary:
+        root = Path(temporary) / "paper-translator"
+        root.mkdir()
+        install_model(root, args.archive)
+        python = root / "venv/bin/python"
+        subprocess.run(["uv", "venv", "--no-config", "--no-project", "--no-python-downloads",
+                        "--python", sys.executable, "--relocatable", root / "venv"], check=True)
+        subprocess.run(["uv", "pip", "install", "--no-config", "--python", python,
+                        "--default-index", "https://pypi.org/simple", "--require-hashes",
+                        "--only-binary", ":all:", "-r", "-"], input=WHEELS, text=True, check=True)
+        worker = Path(__file__).resolve().parents[1] / "crates/zed/src/zed/paper_translate.py"
+        sample = subprocess.run([python, "-I", "-B", worker, root],
+                                input=b'["The robot can avoid obstacles."]',
+                                stdout=subprocess.PIPE, check=True)
+        translation, = json.loads(sample.stdout)
+        if not any("\u4e00" <= char <= "\u9fff" for char in translation):
+            raise ValueError("模型自测没有生成中文。")
+        root.rename(destination)
+    print(f"离线英译中模型已安装到 {destination}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"安装失败。{error}")
