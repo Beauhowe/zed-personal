@@ -76,7 +76,7 @@ class PaperFile:
             while data := stream.read(1024 * 1024):
                 digest.update(data)
             self.digest = digest.hexdigest()
-            info = run_poppler(stream, "pdfinfo", "-")
+            self.info = info = run_poppler(stream, "pdfinfo", "-isodates", "-")
             pages = re.search(rb"^Pages:\s+(\d+)", info, re.M)
             if not pages or len(pages[1]) > 6 or not 1 <= int(pages[1]) <= 100000:
                 raise PaperError("未找到可读取的 PDF 页面。")
@@ -194,12 +194,17 @@ class Annotation:
 
 
 class PaperStore:
-    def __init__(self, database, digest):
+    def __init__(self, database, digest, *, initialize=True):
         self.db = database
         self.doc = digest
-        self.db.execute("""CREATE TABLE IF NOT EXISTS paper_notes (
+        if initialize:
+            self.ensure_schema(database)
+
+    @staticmethod
+    def ensure_schema(database):
+        database.execute("""CREATE TABLE IF NOT EXISTS paper_notes (
             doc TEXT PRIMARY KEY, body TEXT NOT NULL DEFAULT '', page INTEGER NOT NULL DEFAULT 1)""")
-        self.db.execute("""CREATE TABLE IF NOT EXISTS paper_marks (
+        database.execute("""CREATE TABLE IF NOT EXISTS paper_marks (
             doc TEXT NOT NULL, page INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL,
             quote TEXT NOT NULL, note TEXT NOT NULL, PRIMARY KEY(doc, page, first, last))""")
 
