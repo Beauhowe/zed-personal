@@ -457,7 +457,10 @@ def editor_text(editor):
 
 
 class PaperDesk:
-    def __init__(self, browser, path):
+    def __init__(self, browser, path, *, expected=None, start_page=None, start_mark=None):
+        self.expected = expected
+        self.start_page = start_page
+        self.start_mark = start_mark
         self.browser = browser
         self.path = path
         self.closed = self.loading = self.translating = False
@@ -509,6 +512,8 @@ class PaperDesk:
         paper_button(row, "笔记", self.show_notes)
         paper_button(row, "问 AI", self.ask).get_style_context().add_class("ask")
         paper_button(row, "返回", self.browser.leave_paper)
+        if not self.expected:
+            paper_button(row, "论文库", self.browser.toggle_catalog)
 
     def layout_changed(self, panes, area):
         if area.width > 200 and self.layout_width != area.width:
@@ -591,6 +596,8 @@ class PaperDesk:
         self.background(lambda: PaperFile(self.path), self.opened)
 
     def opened(self, document, error):
+        if not error and self.expected and document.digest != self.expected:
+            error = "文件内容与入库时不同，请重新导入，原笔记仍保留。"
         if error:
             self.browser.leave_paper()
             self.browser.message(error)
@@ -600,7 +607,8 @@ class PaperDesk:
         self.store = PaperStore(self.browser.host.library.db, document.digest)
         self.body, page = self.store.state()
         self.notes.get_buffer().set_text(self.body)
-        self.goto(page if 1 <= page <= document.count else 1)
+        page = self.start_page or page
+        self.goto(page if 1 <= page <= document.count else 1, self.start_mark)
 
     def jump(self, entry):
         try:
@@ -653,6 +661,8 @@ class PaperDesk:
             self.selection_changed()
             self.refresh_marks()
             self.store.position(page)
+            if self.browser.host.root:
+                self.browser.host.catalog.record_read(self.document.digest)
             if mark:
                 self.locate(mark)
 

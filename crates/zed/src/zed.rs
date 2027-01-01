@@ -918,7 +918,9 @@ fn register_actions(
     cx: &mut Context<Workspace>,
 ) {
     #[cfg(target_os = "linux")]
-    workspace.register_action(browser::open);
+    workspace
+        .register_action(browser::open)
+        .register_action(browser::open_paper_library);
 
     workspace
         .register_action(|_, _: &OpenDocs, _, cx| cx.open_url(DOCS_URL))
@@ -2393,6 +2395,11 @@ pub fn load_default_keymap(cx: &mut App) {
     cx.bind_keys(
         [
             KeyBinding::new("ctrl-alt-u", browser::NewTab, Some("Workspace")),
+            KeyBinding::new(
+                "ctrl-alt-k",
+                browser::OpenPaperLibrary,
+                Some("Workspace && !AcpThread"),
+            ),
             KeyBinding::new(
                 "ctrl-alt-m",
                 agent_ui::OpenConversationCenter::default(),

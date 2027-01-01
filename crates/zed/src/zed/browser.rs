@@ -17,7 +17,7 @@ use ui::{Icon, IconName, prelude::*};
 use util::ResultExt;
 use workspace::{Item, ModalLayer, Workspace, item::ItemEvent, pane};
 
-gpui::actions!(browser, [NewTab, FocusAddress]);
+gpui::actions!(browser, [NewTab, FocusAddress, OpenPaperLibrary]);
 
 pub(super) fn open(
     workspace: &mut Workspace,
@@ -28,13 +28,22 @@ pub(super) fn open(
     open_tab(workspace, None, window, cx);
 }
 
-fn open_tab(
+pub(super) fn open_paper_library(
     workspace: &mut Workspace,
-    url: Option<String>,
+    _: &OpenPaperLibrary,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let tab = cx.new(|cx| Browser::new(workspace.modal_layer(), url, window, cx));
+    open_tab(workspace, Some(Command::PaperLibrary), window, cx);
+}
+
+fn open_tab(
+    workspace: &mut Workspace,
+    initial: Option<Command>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let tab = cx.new(|cx| Browser::new(workspace.modal_layer(), initial, window, cx));
     workspace.add_item_to_active_pane(Box::new(tab), None, true, window, cx);
 }
 
@@ -42,6 +51,7 @@ fn open_tab(
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Command {
     Show(Placement),
+    PaperLibrary,
     Navigate { url: String },
     Notice { text: String },
     Dispose,
@@ -77,8 +87,15 @@ enum Event {
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Selection {
-    Web { source: String },
-    Paper { page: u32 },
+    Web {
+        source: String,
+    },
+    Paper {
+        page: u32,
+    },
+    Collection {
+        excerpts: Vec<(String, u32, String)>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -201,7 +218,7 @@ fn parent_id(window: &Window) -> Option<u64> {
 
 struct Surface {
     connection: Option<Connection>,
-    initial_url: RefCell<Option<String>>,
+    initial: RefCell<Option<Command>>,
     placement: Cell<Option<Placement>>,
     generation: Cell<u64>,
 }
@@ -234,8 +251,8 @@ impl Surface {
         }
         if self.placement.replace(Some(placement)) != Some(placement) {
             self.send(Command::Show(placement));
-            if let Some(url) = self.initial_url.take() {
-                self.send(Command::Navigate { url });
+            if let Some(command) = self.initial.take() {
+                self.send(command);
             }
         }
     }
@@ -268,7 +285,7 @@ struct Browser {
 impl Browser {
     fn new(
         modals: &Entity<ModalLayer>,
-        url: Option<String>,
+        initial: Option<Command>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -277,7 +294,7 @@ impl Browser {
         let surface = Rc::new(Surface {
             connection: supported
                 .then(|| BrowserHost::connect(cx.entity_id().as_u64(), events, cx)),
-            initial_url: RefCell::new(url),
+            initial: RefCell::new(initial),
             placement: Cell::new(None),
             generation: Cell::new(0),
         });
@@ -354,7 +371,9 @@ impl Browser {
                         && let Some(workspace) = Workspace::for_window(window, cx)
                     {
                         focus.focus(window, cx);
-                        workspace.update(cx, |workspace, cx| open_tab(workspace, url, window, cx));
+                        let initial = url.map(|url| Command::Navigate { url });
+                        workspace
+                            .update(cx, |workspace, cx| open_tab(workspace, initial, window, cx));
                     }
                 });
             }
@@ -397,6 +416,9 @@ fn ask_codex(text: &str, selection: Selection, window: &mut Window, cx: &mut App
     panel.update(cx, |panel, cx| match selection {
         Selection::Web { source } => panel.new_browser_draft(text, &source, window, cx),
         Selection::Paper { page } => panel.new_paper_draft(text, page, window, cx),
+        Selection::Collection { excerpts } => {
+            panel.new_paper_collection_draft(text, &excerpts, window, cx)
+        }
     })?;
     workspace.update(cx, |workspace, cx| {
         workspace.focus_panel::<AgentPanel>(window, cx);
@@ -420,12 +442,21 @@ async fn run_browser(
                 include_str!("browser_downloads.py"),
                 "\n",
                 include_str!("browser_paper.py"),
-                "\n",
+                "\nexec(compile(sys.argv[3], 'paper_library.py', 'exec'))\n",
                 include_str!("browser_webkit.py")
             ),
         ])
         .arg(paths::data_dir())
         .arg(include_str!("paper_translate.py"))
+        // Linux limits each argv entry separately. Keep the collection modules
+        // in their own build-time string, independent of the current project.
+        .arg(concat!(
+            include_str!("paper_index.py"),
+            "\n",
+            include_str!("paper_catalog.py"),
+            "\n",
+            include_str!("paper_library.py")
+        ))
         .current_dir("/")
         .env("GDK_BACKEND", "x11")
         .stdin(Stdio::piped())

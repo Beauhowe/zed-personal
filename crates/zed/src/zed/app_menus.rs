@@ -119,6 +119,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("New", workspace::NewFile),
                 #[cfg(target_os = "linux")]
                 MenuItem::action("New Browser Tab", super::browser::NewTab),
+                #[cfg(target_os = "linux")]
+                MenuItem::action("Paper Library", super::browser::OpenPaperLibrary),
                 MenuItem::action("New Window", workspace::NewWindow),
                 MenuItem::separator(),
                 #[cfg(not(target_os = "macos"))]

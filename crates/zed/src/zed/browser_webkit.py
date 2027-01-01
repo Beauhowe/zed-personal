@@ -43,6 +43,7 @@ kbd { background:#363f4d; border:1px solid #495565; border-radius:5px;
 <kbd>Ctrl H</kbd>查看历史与管理网站数据
 <kbd>Ctrl S</kbd>下载当前网址的原始文件
 <kbd>Ctrl Alt P</kbd>打开本地 PDF 的论文工作台
+<kbd>Ctrl Alt K</kbd>论文库与全文检索
 <kbd>Ctrl Shift A</kbd>将选文放入 Codex 草稿
 <kbd>F6</kbd>返回编辑器</section></main>"""
 
@@ -75,6 +76,19 @@ box.paper button { padding:0 3px; }
 box.paper button.accent { background:#334764; color:#d5e9ff; }
 box.paper button.accent:hover { background:#405b80; }
 box.paper separator { background:#424959; min-width:4px; }
+box.catalog { padding:10px 12px; }
+box.catalog button { padding:2px 8px; }
+box.catalog button.selected { background:#314259; }
+box.catalog button.selected:hover { background:#374c67; }
+box.catalog label.catalog-title { color:#e4ecfa; font-size:17px; font-weight:bold; }
+box.catalog label.catalog-hit { color:#98c6ff; font-size:12px; }
+box.catalog entry { margin:0; }
+box.catalog checkbutton { color:#d7dfeb; }
+box.catalog checkbutton label { padding:2px; }
+box.catalog combobox button { padding:0 4px; }
+box.catalog box.card { background:#252c37; border-radius:8px; padding:10px; }
+box.catalog label.notice { color:#ffc998; }
+box.catalog box.filters { padding-bottom:6px; border-bottom:1px solid #414956; }
 """
 
 
@@ -471,6 +485,7 @@ class Browser:
         self.pdf_uri = None
         self.local_pdfs = set()
         self.paper = None
+        self.catalog = None
         self.notice_timer = None
         self.editing = False
         self.last_title = None
@@ -495,7 +510,7 @@ class Browser:
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.layout = layout
         self.window.add(layout)
-        toolbar = Gtk.Box(spacing=2)
+        toolbar = self.toolbar = Gtk.Box(spacing=2)
         toolbar.get_style_context().add_class("toolbar")
         layout.add(toolbar)
         self.back = self.button(toolbar, "go-previous", "后退  Alt+←", lambda: self.history(-1))
@@ -524,6 +539,7 @@ class Browser:
         toolbar.add(ask)
         self.button(toolbar, "edit-find", "页内查找  Ctrl+F", self.show_find)
         self.button(toolbar, "tab-new", "新标签页  Ctrl+T", lambda: self.send("new", url=""))
+        self.button(toolbar, "folder-documents", "论文库  Ctrl+Alt+K", self.toggle_catalog)
         self.findbar = Gtk.Box(spacing=2)
         self.findbar.get_style_context().add_class("toolbar")
         self.search = Gtk.Entry(placeholder_text="在此页查找")
@@ -650,6 +666,8 @@ class Browser:
         if self.paper:
             self.paper.close(force=True)
         self.closed = True
+        if self.catalog:
+            self.catalog.cancel()
         self.downloads.close()
         if self.notice_timer:
             GLib.source_remove(self.notice_timer)
@@ -695,14 +713,15 @@ class Browser:
         return " ".join((self.view.get_title() or fallback or "新标签页").split())[:160]
 
     def title(self, *_):
-        title = self.page_title()
+        page_title = self.page_title()
+        title = self.catalog.tab_title if self.catalog and self.catalog.active else page_title
         if title != self.last_title:
             self.last_title = title
             self.send("title", title=title)
         if (self.visit and self.view.get_title()
                 and history_url(self.view.get_uri()) == self.visit[0]):
             try:
-                self.host.library.update_title(self.visit, title)
+                self.host.library.update_title(self.visit, page_title)
             except sqlite3.Error:
                 self.message("无法保存网页标题。")
 
@@ -732,7 +751,7 @@ class Browser:
         self.back.set_sensitive(self.view.can_go_back())
         self.forward.set_sensitive(self.view.can_go_forward())
         if event == WebKit2.LoadEvent.STARTED:
-            if not self.leave_paper():
+            if not (self.catalog and self.catalog.active) and not self.leave_paper():
                 self.view.stop_loading()
                 return
             self.navigation += 1
@@ -779,11 +798,38 @@ class Browser:
             return Path(unquote(urlsplit(uri).path))
         return None
 
+    def toggle_catalog(self):
+        if not self.host.root:
+            self.message("请通过 zed-personal 启动，以便在本地保存论文索引。")
+            return
+        if self.catalog and self.catalog.active:
+            if self.paper:
+                self.leave_paper()
+            else:
+                self.catalog.hide()
+            return
+        path = self.pdf_path()
+        if not self.leave_paper():
+            return
+        if self.library.box.get_visible():
+            self.library.hide()
+        self.hide_find()
+        if self.catalog is None:
+            try:
+                self.catalog = PaperLibrary(self)
+            except sqlite3.Error:
+                self.message("无法打开论文库，请检查本地数据库。")
+                return
+        self.catalog.show(path)
+
     def leave_paper(self):
         if self.paper:
             if not self.paper.close():
                 return False
             self.paper = None
+            if self.catalog and self.catalog.active:
+                self.catalog.resume()
+                return True
             self.paper_button.set_label(" 论文 ")
             self.view.show()
             self.view.grab_focus()
@@ -858,6 +904,9 @@ class Browser:
 
     def focus(self):
         self.child.focus_x11(True)
+        if self.catalog and self.catalog.active:
+            self.catalog.focus()
+            return
         self.restore_address()
         self.address.grab_focus()
         self.address.select_region(-1, 0)
@@ -894,7 +943,11 @@ class Browser:
         control = event.state & Gdk.ModifierType.CONTROL_MASK
         alt = event.state & Gdk.ModifierType.MOD1_MASK
         shift = event.state & Gdk.ModifierType.SHIFT_MASK
-        if control and alt and key == Gdk.KEY_p:
+        if control and alt and key == Gdk.KEY_k:
+            self.toggle_catalog()
+        elif self.catalog and self.catalog.active and self.catalog.key(key, control, shift, alt):
+            return True
+        elif control and alt and key == Gdk.KEY_p:
             self.toggle_paper()
         elif self.paper and self.paper.key(key, control, shift, alt):
             return True
@@ -954,6 +1007,8 @@ class Browser:
         elif op == "hide":
             self.child.focus_x11(False)
             self.window.hide()
+        elif op == "paper_library":
+            self.toggle_catalog()
         elif op == "focus":
             self.focus()
         elif op == "blur":
@@ -990,6 +1045,9 @@ class BrowserHost:
             raise RuntimeError("无法启用 WebKit 沙箱。")
         self.context.connect("download-started", self.download)
         self.library = Library(self.root)
+        self.catalog = PaperCatalog(self.library.db)
+        if self.root:
+            self.catalog.initialize()
 
     def download(self, _, download):
         for browser in self.tabs.values():

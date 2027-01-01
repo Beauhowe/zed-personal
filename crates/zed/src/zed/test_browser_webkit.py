@@ -111,6 +111,21 @@ class LibraryTests(unittest.TestCase):
         self.assertFalse(self.library.rows(True, "", 0))
         self.assertEqual(web.history_url(self.url + "#access_token=abc"), self.url)
 
+    def test_paper_tab_name_cannot_replace_the_hidden_website_title(self):
+        browser = web.Browser.__new__(web.Browser)
+        browser.view = Mock()
+        browser.view.get_uri.return_value = self.url
+        browser.view.get_title.return_value = "Website"
+        browser.host = Mock()
+        browser.host.library = self.library
+        browser.send = Mock()
+        browser.last_title = None
+        browser.visit = self.library.visit(self.url, "Initial")
+        browser.catalog = Mock(active=True, tab_title="Private paper")
+        browser.title()
+        browser.send.assert_called_once_with("title", title="Private paper")
+        self.assertEqual(self.library.rows(True, "", 0)[0][:2], (self.url, "Website"))
+
     def test_late_title_never_recreates_or_replaces_history(self):
         with patch.object(web.time, "time_ns", side_effect=[22, 32]):
             old = self.library.visit(self.url, "example.org")
