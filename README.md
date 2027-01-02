@@ -1,9 +1,49 @@
 > [!IMPORTANT]
 > Remove this line to confirm you've reviewed this PR before submitting.
 
-# Zed Personal
+# Zed Personal 1.0
 
-基于 [Zed v1.33.0](https://github.com/zed-industries/zed/tree/v1.33.0) 的 Linux 个人版，支持切换工作模式、管理 AI 对话、监控本地与 SSH 远程训练、对比强化学习实验、浏览网页和跨论文检索。个人版版本号和上游版本号分开维护。详见[更新日志](CHANGELOG.md)。
+基于 [Zed v1.33.0](https://github.com/zed-industries/zed/tree/v1.33.0) 的 Linux 个人版，支持 AI 对话管理、网页浏览、跨论文检索、LaTeX 写作、本地与 SSH 远程训练监控、强化学习实验对比。个人版版本号和上游版本号分开维护。详见[更新日志](CHANGELOG.md)。
+
+## 安装与升级
+
+从 [v1.0.0 发布页](https://github.com/Beauhowe/zed-personal/releases/tag/v1.0.0) 下载 Ubuntu 24.04 x86_64 的 `.deb` 和同名 `.sha256` 文件。在下载目录先校验，再安装。
+
+```bash
+sha256sum -c zed-personal_1.0.0_amd64.deb.sha256 &&
+  sudo apt install ./zed-personal_1.0.0_amd64.deb
+zed-personal --version
+zed-personal .
+```
+
+不需要系统安装时，可下载 `.tar.zst` 和对应的校验文件。需要本机已有运行库、Vulkan 驱动和 X11 或 XWayland。在空目录中解压。
+
+```bash
+sha256sum -c zed-personal-1.0.0-linux-x86_64.tar.zst.sha256 &&
+  tar --zstd -xf zed-personal-1.0.0-linux-x86_64.tar.zst
+./zed-personal/bin/zed-personal .
+```
+
+个人版使用独立的 `zed-personal` 命令。源码版、安装包和免安装版共用 `${XDG_DATA_HOME:-$HOME/.local/share}/zed-personal`。升级或切换前请退出旧版并备份这个目录。若之前设置过同名的本地启动器，`type -a zed-personal` 可查看命令顺序，`/usr/bin/zed-personal` 可直接启动安装包版本。卸载安装包用 `sudo apt remove zed-personal`，个人数据会保留。
+
+## 个人版设置
+
+在编辑器中按 `Ctrl+Alt+N`，或从 **Zed → 个人版设置** 进入。主菜单和设置中心默认使用简体中文，可切换为英文。其他上游界面、扩展和命令面板沿用原文。设置中心还能切换常驻菜单栏、分别调整界面和编辑器字号、选择主题，以及打开常用工作台。在项目文件树内，原有的新建目录快捷键优先。
+
+## LaTeX 写作工作台
+
+在已信任、未共享的本地项目文件夹内打开一份 `.tex`，按 `Ctrl+Alt+Shift+D` 打开工作台。命令面板也可搜索 `workbench: open writing`。中文论文建议先安装 XeLaTeX 和中文支持。
+
+```bash
+sudo apt install texlive-xetex texlive-lang-chinese bubblewrap util-linux
+```
+
+- **编译与预览**　保存源文件，按 `Ctrl+Alt+Shift+T` 或点 **编译并预览**。自动模式识别文件开头的 `% !TeX root = ../main.tex` 和主文档的 `% !TeX program = xelatex`。可点引擎按钮轮换 XeLaTeX、LuaLaTeX、pdfLaTeX 和 Tectonic。Tectonic 需要已缓存的离线资源，biblatex 项目可能还需要 Biber。
+- **连续写作**　勾选 **保存时编译** 后，在当前文稿保存时重新编译。连续保存会合并等待中的请求，关闭工作区或改用另一份源文件后需重新开启。失败时点文件名和行号跳转，或复制编译日志。成功的 PDF 存在个人版目录的 `latex-previews/` 下，工作台可复制路径。不会覆盖项目内的 PDF，失败时保留上次成功的预览。
+- **插入引用**　把单个光标放在正文中，在工作台按键名或标题筛选项目内的 `.bib`，点 **插入引用** 写入 `\cite{键名}`。每次打开重新读取，最多收录 1,000 条，显示前 50 条匹配结果。
+- **AI 润色**　选中不超过 12,000 个字符的正文，打开工作台，点 **AI 润色草稿**。需已配置 Codex。选文和保留公式、引用的要求会放进新草稿，由你审核发送。
+
+编译在本地受限环境中读取磁盘上的项目文件，禁止联网和 shell escape，整体限时 45 秒，单文件限 64 MiB。依赖自定义构建脚本、工作区外文件或在线资源的模板可能无法编译。预览和日志可能含有论文内容，请妥善保管。
 
 ## 工作模式与工作区记忆
 
@@ -223,12 +263,21 @@ sudo apt install poppler-utils bubblewrap util-linux
 按 [Linux 构建指南](docs/src/development/linux.md) 准备 Zed 的开发依赖。浏览器还需要 X11、系统 Python 3、PyGObject、GTK 3 和 WebKitGTK 4.1 接口。下载确认和网页选文需要 WebKitGTK 2.40 或更新版本。Ubuntu 24.04 可使用以下命令。
 
 ```sh
-sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1
-cargo build --locked -p zed --bin zed
+sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 clang lld
+./script/build-zed-personal
 ./script/zed-personal .
 ```
 
-启动脚本使用 `$XDG_DATA_HOME/zed-personal`（默认 `~/.local/share/zed-personal`），配置在该目录的 `config/settings.json`。可以和稳定版并存。脚本使用 X11，在 Wayland 桌面上需要 XWayland。开发版从本地构建目录运行，更新后需重新编译。
+启动脚本优先运行 `target/release-fast/zed`，找不到时使用 `target/debug/zed`。本地开发可执行 `cargo build --locked -p zed --bin zed`，再用 `ZED_PERSONAL_BUILD=debug ./script/zed-personal .` 指定调试版。配置文件位于个人数据目录的 `config/settings.json`。
+
+如需制作安装包，在 Ubuntu 24.04 x86_64 上准备 `patchelf`、`binutils`、`desktop-file-utils`、`dpkg-dev`、`zstd` 和 `cargo-about 0.8.2`。将 `LK_CUSTOM_WEBRTC` 指向构建所用的 WebRTC 库目录，或通过 `--webrtc-license` 提供对应的 LICENSE.md。
+
+```bash
+cargo install --locked cargo-about@0.8.2
+./script/package-zed-personal --binary target/release-fast/zed --output-dir dist
+(cd dist && sha256sum -c *.sha256)
+python3 -B -m unittest discover -s script/personal -p 'test_*.py'
+```
 
 [Rust 端](crates/zed/src/zed/browser.rs) 将浏览器注册为工作区标签，控制显示区域和焦点。[WebKitGTK 端](crates/zed/src/zed/browser_webkit.py) 运行在单独进程中，通过标准输入输出与 Zed 通信。Python 源码编译时嵌入二进制，修改后也需要重新构建。[下载逻辑](crates/zed/src/zed/browser_downloads.py)、[论文索引](crates/zed/src/zed/paper_index.py)、[论文库数据](crates/zed/src/zed/paper_catalog.py)、[论文阅读](crates/zed/src/zed/browser_paper.py)、[翻译流程](crates/zed/src/zed/paper_translate.py) 和浏览器数据处理可以脱离图形环境单独测试。
 
