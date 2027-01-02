@@ -115,6 +115,21 @@ impl TrainingMonitor {
                     .size(IconSize::Small),
             )
             .child(Label::new("训练监控").weight(gpui::FontWeight::MEDIUM))
+            .child(
+                Button::new("open-experiments", "实验中心")
+                    .label_size(LabelSize::Small)
+                    .tooltip(Tooltip::text("实验中心  Ctrl+Alt+X"))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(super::OpenExperiments), cx)
+                    }),
+            )
+            .when(self.archive_error.is_some(), |row| {
+                row.child(
+                    Label::new("记录失败")
+                        .color(Color::Error)
+                        .size(LabelSize::Small),
+                )
+            })
             .child(div().flex_1())
             .child(
                 Button::new(

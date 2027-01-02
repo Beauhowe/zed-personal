@@ -2405,6 +2405,11 @@ pub fn load_default_keymap(cx: &mut App) {
                 Some("Workspace"),
             ),
             KeyBinding::new(
+                "ctrl-alt-x",
+                agent_ui::training_monitor::OpenExperiments,
+                Some("Workspace"),
+            ),
+            KeyBinding::new(
                 "ctrl-alt-shift-q",
                 agent_ui::training_monitor::CopyLog,
                 Some("Workspace"),

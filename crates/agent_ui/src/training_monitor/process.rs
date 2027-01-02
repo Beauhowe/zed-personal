@@ -15,8 +15,15 @@ pub(super) struct Tracked {
     pub pid: u32,
     pub start: u64,
     pub label: String,
+    pub event_dir: Option<PathBuf>,
     logs: Vec<Log>,
     ended: bool,
+}
+
+impl Tracked {
+    pub fn log_dir(&self) -> Option<PathBuf> {
+        Some(self.logs.first()?.path.parent()?.to_owned())
+    }
 }
 
 #[derive(Debug)]
@@ -51,7 +58,8 @@ impl Log {
             return None;
         }
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        if extension != "log"
+        if !is_event(&path)
+            && extension != "log"
             && !((descriptor <= 2 || tee)
                 && matches!(extension.as_str(), "txt" | "out" | "err" | "jsonl"))
         {
@@ -153,10 +161,16 @@ fn training_label(argv: &[String]) -> Option<String> {
     detect_argv(argv)
 }
 
+fn is_event(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"events.out.tfevents."))
+}
+
 struct Candidate {
     start: u64,
     label: String,
     logs: Vec<Log>,
+    event_dir: Option<PathBuf>,
     pipes: Vec<u64>,
 }
 
@@ -194,6 +208,7 @@ fn inspect(
         training_label(&argv)?
     };
     let mut logs = Vec::new();
+    let mut event_dir = None;
     let mut pipes = Vec::new();
     if let Ok(entries) = fs::read_dir(directory.join("fd")) {
         for entry in entries.flatten().take(4096) {
@@ -219,7 +234,11 @@ fn inspect(
                     Log::from_descriptor(directory, descriptor, path, roots, uid, tee)
                 && !logs.contains(&log)
             {
-                logs.push(log);
+                if is_event(&log.path) {
+                    event_dir = log.path.parent().map(Path::to_owned);
+                } else {
+                    logs.push(log);
+                }
             }
         }
     }
@@ -237,6 +256,7 @@ fn inspect(
         start,
         label,
         logs,
+        event_dir,
         pipes,
     })
 }
@@ -343,9 +363,13 @@ fn scan_proc(proc_root: &Path, roots: &[PathBuf], uid: u32, previous: Vec<Tracke
             pid: top,
             start: root.start,
             label: root.label.clone(),
+            event_dir: None,
             logs: Vec::new(),
             ended: false,
         });
+        if tracked.event_dir.is_none() {
+            tracked.event_dir = candidate.event_dir.clone();
+        }
         let piped = candidate
             .pipes
             .iter()

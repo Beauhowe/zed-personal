@@ -126,7 +126,9 @@ image.workspace = true
 reqwest_client = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+crc = "3.3"
 libc.workspace = true
+prost.workspace = true
 
 [dev-dependencies]
 acp_thread = { workspace = true, features = ["test-support"] }

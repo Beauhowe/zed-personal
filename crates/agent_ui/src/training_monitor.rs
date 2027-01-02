@@ -1,7 +1,13 @@
+mod artifacts;
+mod center;
+mod chart;
 mod detection;
+mod experiments;
 mod logs;
+mod metrics;
 mod process;
 mod resources;
+mod tensorboard;
 mod view;
 
 use std::{
@@ -21,7 +27,7 @@ use project::{Project, trusted_worktrees::TrustedWorktrees};
 use serde_json::Value;
 use workspace::Workspace;
 
-gpui::actions!(training_monitor, [Toggle, CopyLog]);
+gpui::actions!(training_monitor, [Toggle, CopyLog, OpenExperiments]);
 
 const HISTORY_LIMIT: usize = 8;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(1200);
@@ -31,6 +37,11 @@ pub fn install(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<
     let project = workspace.project().clone();
     let panel = cx.new(|cx| TrainingMonitor::new(owner, project, window, cx));
     workspace.add_panel(panel, window, cx);
+    workspace.register_action(|workspace, _: &OpenExperiments, window, cx| {
+        if let Some(panel) = workspace.panel::<TrainingMonitor>(cx) {
+            workspace.toggle_modal(window, cx, |_, cx| center::Center::new(panel, cx));
+        }
+    });
     workspace.register_action(|workspace, _: &Toggle, window, cx| {
         if workspace
             .panel::<TrainingMonitor>(cx)
@@ -160,6 +171,9 @@ struct Run {
     source: Source,
     label: String,
     started: Instant,
+    created: i64,
+    event_dir: Option<PathBuf>,
+    log_dir: Option<PathBuf>,
     status: Status,
     final_polls: u8,
     file: Option<String>,
@@ -172,6 +186,9 @@ impl Run {
             source,
             label,
             started: Instant::now(),
+            created: chrono::Utc::now().timestamp_millis(),
+            event_dir: None,
+            log_dir: None,
             status: Status::Running,
             final_polls: 3,
             file: None,
@@ -254,6 +271,10 @@ struct TrainingMonitor {
     lines: Vec<gpui::SharedString>,
     scroll: UniformListScrollHandle,
     copied: bool,
+    center: Option<WeakEntity<center::Center>>,
+    catalog: experiments::Catalog,
+    reload: bool,
+    archive_error: Option<String>,
     _poll: Task<()>,
 }
 
@@ -265,6 +286,7 @@ impl TrainingMonitor {
         cx: &mut Context<Self>,
     ) -> Self {
         let poll = cx.spawn_in(window, async move |this, cx| {
+            let mut archive = experiments::Archive::default();
             loop {
                 let Ok((roots, tracked, visible, cpu_time)) = this.update(cx, |panel, cx| {
                     panel.sync_scope(cx);
@@ -289,23 +311,67 @@ impl TrainingMonitor {
                             (roots, samples, stats)
                         })
                         .await;
-                    if this
-                        .update_in(cx, |panel, window, cx| {
-                            if let Some(stats) = stats {
-                                panel.stats = stats;
-                            }
-                            panel.sync_scope(cx);
-                            if panel.roots == roots {
-                                panel.refresh(samples, window, cx);
-                            }
-                            if panel.visible {
-                                cx.notify();
-                            }
+                    let Ok(request) = this.update_in(cx, |panel, window, cx| {
+                        if let Some(stats) = stats {
+                            panel.stats = stats;
+                        }
+                        panel.sync_scope(cx);
+                        if roots != panel.roots {
+                            return None;
+                        }
+                        panel.refresh(samples, window, cx);
+                        Some(experiments::Request {
+                            readings: panel
+                                .runs
+                                .iter()
+                                .map(experiments::Reading::from_run)
+                                .collect(),
+                            open: panel
+                                .center
+                                .as_ref()
+                                .is_some_and(|center| center.upgrade().is_some()),
+                            refresh: std::mem::take(&mut panel.reload),
                         })
-                        .is_err()
-                    {
+                    }) else {
                         break;
+                    };
+                    if let Some(request) = request {
+                        let (roots, next, result) = cx
+                            .background_spawn(async move {
+                                let result = archive.update(&experiments::base(), &roots, request);
+                                (roots, archive, result)
+                            })
+                            .await;
+                        archive = next;
+                        if this
+                            .update(cx, |panel, cx| {
+                                panel.sync_scope(cx);
+                                if panel.roots != roots {
+                                    return;
+                                }
+                                let mut changed = false;
+                                let error = match result {
+                                    Ok(catalog) => {
+                                        if let Some(catalog) = catalog {
+                                            changed = true;
+                                            panel.catalog = catalog;
+                                        }
+                                        None
+                                    }
+                                    Err(error) => Some(format!("实验记录更新失败 · {error}")),
+                                };
+                                if changed || error != panel.archive_error {
+                                    panel.archive_error = error;
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
+                } else {
+                    archive = experiments::Archive::default();
                 }
                 cx.background_executor().timer(SAMPLE_INTERVAL).await;
             }
@@ -327,6 +393,10 @@ impl TrainingMonitor {
             lines: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             copied: false,
+            center: None,
+            catalog: experiments::Catalog::default(),
+            reload: false,
+            archive_error: None,
             _poll: poll,
         }
     }
@@ -349,6 +419,9 @@ impl TrainingMonitor {
             self.roots = roots;
             self.runs.clear();
             self.tracked.clear();
+            self.catalog = experiments::Catalog::default();
+            self.archive_error = None;
+            cx.notify();
             self.selected = 0;
             self.manual_selection = false;
             self.show_log(cx);
@@ -390,6 +463,12 @@ impl TrainingMonitor {
                 .map(logs::clean)
                 .unwrap_or_default();
             if let Some(run) = self.runs.iter_mut().find(|run| run.source == source) {
+                if process.event_dir.is_some() {
+                    run.event_dir = process.event_dir.clone();
+                }
+                if let Some(dir) = process.log_dir() {
+                    run.log_dir = Some(dir);
+                }
                 run.status = if sample.running {
                     Status::Running
                 } else {
@@ -400,7 +479,10 @@ impl TrainingMonitor {
                     run.file = sample.file;
                 }
             } else if !previous && sample.running {
+                let log_dir = process.log_dir();
                 let mut run = Run::new(source, process.label);
+                run.log_dir = log_dir;
+                run.event_dir = process.event_dir;
                 run.output = output;
                 run.file = sample.file;
                 self.insert(run, window, cx);
