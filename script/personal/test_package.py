@@ -44,7 +44,10 @@ class PackageTest(unittest.TestCase):
         file = self.root / "example"
         file.write_text("/build/.cache/zed-personal/cargo/registry/src")
         package.check_private_paths(file)
+        file.write_text("/Users/you/Documents/GitHub/worktrees/some-monorepo/working-tree-three/packages/deeply/nested/service/backend/src")
+        package.check_private_paths(file)
         for path in [f"{Path.home()}/.cache", "/build/Documents/someone/zed-personal/target",
+                     "/Users/you/Documents/other-project/main.rs",
                      "/home/builder/.cache/zed-personal/test"]:
             file.write_text("builder=" + path)
             with self.subTest(path=path), self.assertRaises(ValueError):

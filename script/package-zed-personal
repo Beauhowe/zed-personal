@@ -67,7 +67,11 @@ def check_private_paths(path):
         markers.extend(b"/build/" + folder + b"/" for folder in (b"Documents", b"Desktop", b"Downloads", b".config"))
         if ROOT.is_relative_to(Path.home()):
             markers.append(b"/build/" + os.fsencode(ROOT.relative_to(Path.home())) + b"/")
-        if any(data.find(marker) >= 0 for marker in markers) or re.search(private_path, data):
+        # This exact, public example is compiled into terminal_tool_header.rs.
+        demo = b"/Users/you/Documents/GitHub/worktrees/some-monorepo/working-tree-three/packages/deeply/nested/service/backend/src"
+        if any(data.find(marker) >= 0 for marker in markers) or any(
+            data[match.start():match.start() + len(demo)] != demo for match in re.finditer(private_path, data)
+        ):
             raise ValueError(f"{path.name} contains local build paths. Apply the checkout prefix map after the home map.")
 
 
