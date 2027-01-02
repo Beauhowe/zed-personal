@@ -133,7 +133,7 @@ pub(super) struct Reading {
     active: bool,
     directory: Option<PathBuf>,
     event: bool,
-    text: String,
+    text: Arc<str>,
 }
 
 impl Reading {
@@ -254,10 +254,13 @@ impl Archive {
                 .unwrap_or_else(|_| Utc::now().timestamp_millis().to_string())
         });
         let key = digest(format!("{}-{}", *BOOT, sample.id));
-        let signature = digest(format!(
-            "{}{}{:?}{}",
-            sample.state, sample.event, sample.directory, sample.text
+        let mut signature = Sha256::new();
+        signature.update(format!(
+            "{}{}{:?}",
+            sample.state, sample.event, sample.directory
         ));
+        signature.update(sample.text.as_bytes());
+        let signature = format!("{:x}", signature.finalize());
         let id = if sample.event
             && let Some(directory) = &sample.directory
         {

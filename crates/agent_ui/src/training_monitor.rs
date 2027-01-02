@@ -12,6 +12,7 @@ mod view;
 
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -177,7 +178,7 @@ struct Run {
     status: Status,
     final_polls: u8,
     file: Option<String>,
-    output: String,
+    output: Arc<str>,
 }
 
 impl Run {
@@ -192,7 +193,7 @@ impl Run {
             status: Status::Running,
             final_polls: 3,
             file: None,
-            output: String::new(),
+            output: Arc::default(),
         }
     }
 
@@ -248,8 +249,8 @@ impl Run {
             };
         }
         let text = logs::snapshot(call, cx);
-        if !text.is_empty() {
-            self.output = text;
+        if !text.is_empty() && text != self.output.as_ref() {
+            self.output = text.into();
         }
     }
 }
@@ -320,16 +321,20 @@ impl TrainingMonitor {
                             return None;
                         }
                         panel.refresh(samples, window, cx);
+                        let open = panel
+                            .center
+                            .as_ref()
+                            .is_some_and(|center| center.upgrade().is_some());
+                        if !open && panel.runs.is_empty() {
+                            return None;
+                        }
                         Some(experiments::Request {
                             readings: panel
                                 .runs
                                 .iter()
                                 .map(experiments::Reading::from_run)
                                 .collect(),
-                            open: panel
-                                .center
-                                .as_ref()
-                                .is_some_and(|center| center.upgrade().is_some()),
+                            open,
                             refresh: std::mem::take(&mut panel.reload),
                         })
                     }) else {
@@ -475,7 +480,9 @@ impl TrainingMonitor {
                     Status::Exited
                 };
                 if !output.is_empty() {
-                    run.output = output;
+                    if run.output.as_ref() != output {
+                        run.output = output.into();
+                    }
                     run.file = sample.file;
                 }
             } else if !previous && sample.running {
@@ -483,7 +490,7 @@ impl TrainingMonitor {
                 let mut run = Run::new(source, process.label);
                 run.log_dir = log_dir;
                 run.event_dir = process.event_dir;
-                run.output = output;
+                run.output = output.into();
                 run.file = sample.file;
                 self.insert(run, window, cx);
             }
@@ -549,7 +556,7 @@ impl TrainingMonitor {
         let output = self
             .runs
             .get(self.selected)
-            .map_or("", |run| run.output.as_str());
+            .map_or("", |run| run.output.as_ref());
         if self.displayed != output {
             self.displayed = output.to_owned();
             self.lines = output.lines().map(gpui::SharedString::from).collect();
