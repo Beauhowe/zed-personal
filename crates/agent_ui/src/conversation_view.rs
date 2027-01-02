@@ -2180,6 +2180,16 @@ impl ConversationView {
             return;
         };
         let is_subagent = thread.read(cx).parent_session_id().is_some();
+        #[cfg(target_os = "linux")]
+        if matches!(
+            event,
+            AcpThreadEvent::NewEntry | AcpThreadEvent::EntryUpdated(_)
+        ) && self
+            .thread_view(&session_id)
+            .is_some_and(|view| !view.read(cx).is_loading_contents)
+        {
+            crate::training_monitor::observe(&self.workspace, thread, event, window, cx);
+        }
         if !is_subagent && self.root_session_id.as_ref() == Some(&session_id) {
             self.handle_backup_event(thread, event, cx);
         }

@@ -1880,6 +1880,12 @@ impl ToolCall {
         }
     }
 
+    /// Explicit tool content, excluding the Markdown fallback that renders
+    /// the entire raw output object when no structured content was provided.
+    pub fn structured_content(&self) -> &[ToolCallContent] {
+        &self.structured_content
+    }
+
     pub fn content(&self) -> &[ToolCallContent] {
         if self.structured_content.is_empty() {
             self.raw_output_content

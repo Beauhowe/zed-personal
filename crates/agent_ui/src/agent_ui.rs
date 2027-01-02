@@ -34,6 +34,8 @@ pub mod test_support;
 mod thread_import;
 pub mod thread_metadata_store;
 pub mod thread_worktree_archive;
+#[cfg(target_os = "linux")]
+pub mod training_monitor;
 
 pub mod threads_archive_view;
 mod ui;
