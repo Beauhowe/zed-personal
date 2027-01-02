@@ -941,8 +941,11 @@ class Browser:
             self.view.stop_loading()
             return
         url = self.view.get_uri() or ""
-        if url.startswith("file:") and not self.allow_pdf(unquote(urlsplit(url).path)):
-            return
+        if url.startswith("file:"):
+            path = Path(unquote(urlsplit(url).path))
+            if not self.allow_pdf(path) or self.pdf_uri != path.as_uri():
+                self.pdf_uri = None
+                return
         if bypass:
             self.view.reload_bypass_cache()
         else:
@@ -1011,9 +1014,16 @@ class Browser:
         control = event.state & Gdk.ModifierType.CONTROL_MASK
         alt = event.state & Gdk.ModifierType.MOD1_MASK
         shift = event.state & Gdk.ModifierType.SHIFT_MASK
-        if control and alt and not shift and key in (Gdk.KEY_o, Gdk.KEY_v):
+        shortcuts = {
+            (False, Gdk.KEY_o): "switch_mode",
+            (False, Gdk.KEY_v): "open_servers",
+            (True, Gdk.KEY_d): "open_writing",
+            (True, Gdk.KEY_t): "compile_latex",
+        }
+        action = shortcuts.get((bool(shift), key))
+        if control and alt and action:
             self.child.focus_x11(False)
-            self.send("switch_mode" if key == Gdk.KEY_o else "open_servers")
+            self.send(action)
         elif control and alt and key == Gdk.KEY_k:
             self.toggle_catalog()
         elif self.catalog and self.catalog.active and self.catalog.key(key, control, shift, alt):
@@ -1073,8 +1083,12 @@ class Browser:
 
     def command(self, op, **args):
         if op == "show":
+            focus = args.pop("focus", True)
             if self.child.attach(**args):
-                self.focus()
+                if focus:
+                    self.focus()
+                else:
+                    self.child.focus_x11(False)
         elif op == "hide":
             self.child.focus_x11(False)
             self.window.hide()
@@ -1082,6 +1096,9 @@ class Browser:
             self.restore(args["location"])
         elif op == "paper_library":
             self.toggle_catalog()
+        elif op == "refresh_pdf" and self.pdf_path() and not self.paper:
+            # Navigation consumes the one-time file grant, even for the same URI.
+            self.reload(bypass=True)
         elif op == "focus":
             self.focus()
         elif op == "blur":

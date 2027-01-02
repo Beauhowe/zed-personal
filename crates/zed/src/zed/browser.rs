@@ -32,6 +32,7 @@ pub(super) enum Target {
     Web,
     Library,
     Paper(std::path::PathBuf),
+    Preview(std::path::PathBuf),
     Reading,
 }
 
@@ -63,6 +64,14 @@ pub(super) fn activate_or_open(
                 (Target::Web, Location::Start | Location::Web { .. }) => 1,
                 (Target::Library, Location::Library) => 1,
                 (Target::Paper(expected), Location::Pdf { path, .. }) if path == expected => 1,
+                (
+                    Target::Preview(expected),
+                    Location::Pdf {
+                        path,
+                        reader: false,
+                        ..
+                    },
+                ) if path == expected => 1,
                 (Target::Reading, Location::Pdf { path, .. })
                     if workspace
                         .project()
@@ -80,11 +89,22 @@ pub(super) fn activate_or_open(
         .max_by_key(|(priority, active, _)| (*priority, *active));
     if let Some((_, _, tab)) = matching {
         workspace.activate_item(&tab, true, true, window, cx);
+        if matches!(target, Target::Preview(_)) {
+            tab.read(cx).surface.send(Command::RefreshPdf);
+        }
         return tab.entity_id();
     }
     let initial = match target {
         Target::Web => None,
         Target::Reading | Target::Library => Some(Command::PaperLibrary),
+        Target::Preview(path) => Some(Command::Restore {
+            location: Location::Pdf {
+                path,
+                reader: false,
+                page: None,
+            }
+            .validated(),
+        }),
         Target::Paper(path) => Some(Command::Restore {
             location: Location::Pdf {
                 path,
@@ -95,6 +115,21 @@ pub(super) fn activate_or_open(
         }),
     };
     add_tab(workspace, pane, initial, window, cx)
+}
+
+pub(super) fn refresh_preview(workspace: &Workspace, pdf: &str, cx: &App) {
+    for tab in workspace.items_of_type::<Browser>(cx) {
+        let tab = tab.read(cx);
+        if let Location::Pdf {
+            path,
+            reader: false,
+            ..
+        } = &tab.session.location
+            && path == std::path::Path::new(pdf)
+        {
+            tab.surface.send(Command::RefreshPdf);
+        }
+    }
 }
 
 pub(super) fn open(
@@ -148,11 +183,22 @@ fn add_tab(
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Command {
-    Show(Placement),
-    Restore { location: Location },
+    Show {
+        #[serde(flatten)]
+        placement: Placement,
+        focus: bool,
+    },
+    Restore {
+        location: Location,
+    },
     PaperLibrary,
-    Navigate { url: String },
-    Notice { text: String },
+    RefreshPdf,
+    Navigate {
+        url: String,
+    },
+    Notice {
+        text: String,
+    },
     Dispose,
     Hide,
     Focus,
@@ -167,6 +213,8 @@ enum Event {
     },
     SwitchMode,
     OpenServers,
+    OpenWriting,
+    CompileLatex,
     Title {
         title: String,
     },
@@ -340,7 +388,7 @@ impl Surface {
         }
     }
 
-    fn place(&self, parent: u64, bounds: Bounds<Pixels>, scale: f32) {
+    fn place(&self, parent: u64, bounds: Bounds<Pixels>, scale: f32, focus: bool) {
         let device = |value: Pixels| (f32::from(value) * scale).round() as i32;
         let placement = Placement {
             parent,
@@ -354,7 +402,7 @@ impl Surface {
             return;
         }
         if self.placement.replace(Some(placement)) != Some(placement) {
-            self.send(Command::Show(placement));
+            self.send(Command::Show { placement, focus });
             if let Some(command) = self.initial.take() {
                 self.send(command);
             }
@@ -511,12 +559,16 @@ impl Browser {
             | Event::Next
             | Event::Palette
             | Event::SwitchMode
+            | Event::OpenWriting
+            | Event::CompileLatex
             | Event::OpenServers => {
                 self.surface.send(Command::Blur);
                 self.focus.focus(window, cx);
                 let action: Box<dyn gpui::Action> = match event {
                     Event::SwitchMode => Box::new(super::modes::SwitchMode),
                     Event::OpenServers => Box::new(super::modes::OpenServers),
+                    Event::OpenWriting => Box::new(super::writing::OpenWriting),
+                    Event::CompileLatex => Box::new(super::writing::CompileLatex),
                     Event::Next => Box::new(pane::ActivateNextItem::default()),
                     Event::Previous => Box::new(pane::ActivatePreviousItem::default()),
                     _ => Box::new(zed_actions::command_palette::Toggle),
@@ -648,6 +700,7 @@ impl Render for Browser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let surface = self.surface.clone();
         let blocked = self.blocked;
+        let focus = self.focus.clone();
         div()
             .id(("embedded-browser", cx.entity_id()))
             .key_context("Browser")
@@ -686,6 +739,7 @@ impl Render for Browser {
                             parent,
                             bounds.intersect(&window.content_mask().bounds),
                             window.scale_factor(),
+                            focus.is_focused(window),
                         );
                         // X11 marks the parent inactive when the child takes focus.
                         // At that point clicking a sibling may no longer fire on_blur.

@@ -20,6 +20,8 @@ pub mod telemetry_log;
 pub mod visual_tests;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows_only_instance;
+#[cfg(target_os = "linux")]
+mod writing;
 
 use agent_settings::{UserAgentsMdState, init_user_agents_md};
 use agent_ui::AgentDiffToolbar;
@@ -662,6 +664,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         if paths::data_dir().ends_with("zed-personal") {
             agent_ui::training_monitor::install(workspace, window, cx);
             modes::install(workspace, window, cx);
+            writing::install(workspace, cx);
             workspace.register_action(servers::open);
         }
         let panels_task = initialize_panels(window, cx);
@@ -2410,6 +2413,8 @@ pub fn load_default_keymap(cx: &mut App) {
         [
             KeyBinding::new("ctrl-alt-u", browser::NewTab, Some("Workspace")),
             KeyBinding::new("ctrl-alt-o", modes::SwitchMode, Some("Workspace")),
+            KeyBinding::new("ctrl-alt-shift-d", writing::OpenWriting, Some("Workspace")),
+            KeyBinding::new("ctrl-alt-shift-t", writing::CompileLatex, Some("Workspace")),
             KeyBinding::new("ctrl-alt-v", modes::OpenServers, Some("Workspace")),
             KeyBinding::new(
                 "ctrl-alt-q",
@@ -6970,6 +6975,28 @@ mod tests {
             shown_notifications, 0,
             "fixing the global tasks file should dismiss the notification"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    async fn writing_shortcuts_do_not_shadow_pane_actions(cx: &mut gpui::TestAppContext) {
+        let _app_state = init_keymap_test(cx);
+        cx.update(load_default_keymap);
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            for expected in [
+                KeyBinding::new("ctrl-alt-shift-d", writing::OpenWriting, None),
+                KeyBinding::new("ctrl-alt-shift-t", writing::CompileLatex, None),
+            ] {
+                let matches = keymap
+                    .bindings()
+                    .filter(|binding| binding.keystrokes() == expected.keystrokes())
+                    .map(|binding| binding.action().name())
+                    .collect::<Vec<_>>();
+                assert_eq!(matches, [expected.action().name()]);
+            }
+        });
     }
 
     #[gpui::test]

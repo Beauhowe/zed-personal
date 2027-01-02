@@ -4720,7 +4720,7 @@ impl AgentPanel {
         self.new_selection_draft(paper_collection_prompt(question, excerpts)?, window, cx)
     }
 
-    fn new_selection_draft(
+    pub fn new_selection_draft(
         &mut self,
         prompt: ExternalSourcePrompt,
         window: &mut Window,

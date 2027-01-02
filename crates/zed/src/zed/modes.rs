@@ -371,7 +371,11 @@ fn writing(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Work
         .and_then(|path| project.entry_for_path(&path, cx))
         .is_some_and(|entry| entry.is_file())
     {
-        notice(workspace, "尚未找到同名 PDF。编译后再选择写作模式。", cx);
+        notice(
+            workspace,
+            "按 Ctrl+Alt+Shift+D 打开写作工作台，编译并预览 PDF。",
+            cx,
+        );
         return;
     }
     let split_needed = workspace.panes().len() == 1;

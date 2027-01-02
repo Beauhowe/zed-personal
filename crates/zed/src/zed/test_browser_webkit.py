@@ -72,6 +72,38 @@ class SessionTests(unittest.TestCase):
         browser.view, browser.send = Mock(), Mock()
         browser.view.get_uri.return_value = "about:blank"
 
+    def test_background_preview_does_not_intercept_source_keystrokes(self):
+        browser = self.browser
+        browser.child = Mock()
+        browser.focus = Mock()
+        browser.child.attach.return_value = True
+        browser.command("show", focus=False, parent=42)
+        browser.child.attach.assert_called_once_with(parent=42)
+        browser.child.focus_x11.assert_called_once_with(False)
+        browser.focus.assert_not_called()
+        browser.command("show", focus=True, parent=42)
+        browser.focus.assert_called_once_with()
+
+    def test_rebuild_renews_only_the_original_pdf_grant(self):
+        browser = self.browser
+        browser.leave_paper = Mock(return_value=True)
+        browser.message = Mock()
+        with TemporaryDirectory() as temp:
+            path = Path(temp).resolve() / "论文 方法.pdf"
+            path.write_bytes(b"%PDF-1.7")
+            browser.view.get_uri.return_value = path.as_uri()
+            browser.command("refresh_pdf")
+            browser.view.reload_bypass_cache.assert_not_called()
+            browser.local_pdfs.add(path.as_uri())
+            browser.command("refresh_pdf")
+            browser.view.reload_bypass_cache.assert_called_once_with()
+            self.assertEqual(browser.pdf_uri, path.as_uri())
+            other = path.rename(path.with_name("other.pdf"))
+            path.symlink_to(other)
+            browser.command("refresh_pdf")
+            self.assertIsNone(browser.pdf_uri)
+            browser.view.reload_bypass_cache.assert_called_once_with()
+
     def test_web_location_omits_query_fragment_and_title(self):
         browser = self.browser
         browser.view.get_uri.return_value = "https://example.org/news?q=hidden#secret"
