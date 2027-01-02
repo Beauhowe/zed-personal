@@ -61,6 +61,92 @@ class AddressTests(unittest.TestCase):
                 self.assertIsNone(address_url(text))
 
 
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        browser = self.browser = web.Browser.__new__(web.Browser)
+        browser.host = Mock()
+        browser.closed = False
+        browser._paper = browser.pending_reader = browser.catalog = None
+        browser.local_pdfs = set()
+        browser.last_location = {"kind": "start"}
+        browser.view, browser.send = Mock(), Mock()
+        browser.view.get_uri.return_value = "about:blank"
+
+    def test_web_location_omits_query_fragment_and_title(self):
+        browser = self.browser
+        browser.view.get_uri.return_value = "https://example.org/news?q=hidden#secret"
+        browser.publish_location()
+        browser.publish_location()
+        browser.send.assert_called_once_with("location", location={
+            "kind": "web", "url": "https://example.org/news",
+        })
+        for url in ("https://example.org/news?access_token=hidden", "file:///tmp/not-granted.pdf",
+                    "https://person:password@example.org", "data:text/html,hidden"):
+            browser.view.get_uri.return_value = url
+            browser.publish_location()
+            self.assertEqual(browser.last_location, {"kind": "start"})
+        self.assertEqual(browser.send.call_count, 2)
+
+    def test_reader_receives_committed_page_and_returns_to_library(self):
+        browser = self.browser
+        browser.catalog = Mock(active=True)
+        path = Path("/tmp/Figure #一.pdf")
+        desk = Mock(path=path, page=0, start_page=3)
+        browser.paper = desk
+        self.assertEqual(browser.last_location, dict(kind="pdf", path=str(path), page=3, reader=True))
+        desk.page = 4
+        desk.number.connect.call_args.args[1](desk.number)
+        self.assertEqual(browser.last_location["page"], 4)
+        browser.paper = None
+        self.assertEqual(browser.last_location, {"kind": "library"})
+        browser.catalog.active = False
+        browser.view.get_uri.return_value = path.as_uri()
+        browser.local_pdfs.add(path.as_uri())
+        browser.publish_location()
+        self.assertEqual(browser.last_location, dict(kind="pdf", path=str(path), page=None, reader=False))
+
+    def test_restore_rechecks_file_contents_and_defers_reader_until_navigation(self):
+        browser = self.browser
+        browser.navigate, browser.message = Mock(), Mock()
+        with TemporaryDirectory() as temp:
+            path = Path(temp).resolve() / "Figure #一.pdf"
+            location = dict(kind="pdf", path=str(path), page=2, reader=True)
+            path.write_bytes(b"not pdf")
+            browser.command("restore", location=location)
+            browser.navigate.assert_not_called()
+            browser.send.assert_called_once_with("location", location={"kind": "start"})
+            path.write_bytes(b"%PDF-1.7")
+            browser.command("restore", location=location)
+            browser.navigate.assert_called_once_with(path.as_uri())
+            self.assertEqual(browser.pending_reader, (path.as_uri(), 2))
+            browser.view.get_uri.return_value = path.as_uri()
+            browser.local_pdfs.add(path.as_uri())
+            browser.publish_location()
+            self.assertEqual(browser.send.call_count, 1)
+
+    def test_temporary_profile_neither_publishes_nor_restores(self):
+        browser = self.browser
+        browser.host.root = None
+        browser.navigate = Mock()
+        browser.view.get_uri.return_value = "https://example.org/news"
+        browser.publish_location()
+        browser.command("restore", location={"kind": "web", "url": "https://example.org/news"})
+        browser.send.assert_not_called()
+        browser.navigate.assert_not_called()
+
+    def test_mode_and_server_keys_take_precedence_in_the_paper_library(self):
+        browser = self.browser
+        browser.child, browser.catalog = Mock(), Mock(active=True)
+        gdk = Mock(KEY_o=111, KEY_v=118, keyval_to_lower=lambda key: key)
+        gdk.ModifierType = Mock(CONTROL_MASK=1, MOD1_MASK=2, SHIFT_MASK=4)
+        with patch.object(web, "Gdk", gdk, create=True):
+            for key, action in ((111, "switch_mode"), (118, "open_servers")):
+                self.assertTrue(browser.key(None, Mock(keyval=key, state=3)))
+                browser.child.focus_x11.assert_called_with(False)
+                browser.send.assert_called_with(action)
+        browser.catalog.key.assert_not_called()
+
+
 class LibraryTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -122,8 +208,12 @@ class LibraryTests(unittest.TestCase):
         browser.last_title = None
         browser.visit = self.library.visit(self.url, "Initial")
         browser.catalog = Mock(active=True, tab_title="Private paper")
+        browser.closed = False
+        browser._paper = browser.pending_reader = None
+        browser.last_location = {"kind": "start"}
         browser.title()
-        browser.send.assert_called_once_with("title", title="Private paper")
+        browser.send.assert_any_call("location", location={"kind": "library"})
+        browser.send.assert_called_with("title", title="Private paper")
         self.assertEqual(self.library.rows(True, "", 0)[0][:2], (self.url, "Website"))
 
     def test_late_title_never_recreates_or_replaces_history(self):

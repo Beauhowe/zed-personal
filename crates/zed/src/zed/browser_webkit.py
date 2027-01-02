@@ -400,7 +400,6 @@ class ChildWindow:
         self.window = window
         window.set_decorated(False)
         window.set_focus_on_map(False)
-        window.set_default_size(640, 480)
         self.parent_id = None
         self.display = window.get_display()
         if not isinstance(self.display, GdkX11.X11Display):
@@ -422,6 +421,8 @@ class ChildWindow:
         if self.parent_id != parent:
             self.xlib.XReparentWindow(self.connection, self.child_id, parent, x, y)
             self.parent_id = parent
+        scale = self.window.get_scale_factor()
+        self.window.resize(max(1, width // scale), max(1, height // scale))
         self.window.show()
         # Keep the host's device-pixel bounds even on scaled X11 monitors.
         self.xlib.XMoveResizeWindow(self.connection, self.child_id, x, y, width, height)
@@ -484,7 +485,9 @@ class Browser:
         self.window.connect("delete-event", lambda *_: self.send("close") or True)
         self.pdf_uri = None
         self.local_pdfs = set()
-        self.paper = None
+        self._paper = None
+        self.pending_reader = None
+        self.last_location = {"kind": "start"}
         self.catalog = None
         self.notice_timer = None
         self.editing = False
@@ -509,7 +512,16 @@ class Browser:
 
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.layout = layout
-        self.window.add(layout)
+        # GTK otherwise enlarges its toplevel to fit the widest toolbar,
+        # drawing outside the pane on splits. Only scroll when the contents
+        # cannot shrink any further. WebKit and the reader scroll normally.
+        overflow = Gtk.ScrolledWindow()
+        overflow.set_overlay_scrolling(False)
+        viewport = Gtk.Viewport(shadow_type=Gtk.ShadowType.NONE)
+        viewport.add(layout)
+        overflow.add(viewport)
+        self.window.add(overflow)
+        overflow.show_all()
         toolbar = self.toolbar = Gtk.Box(spacing=2)
         toolbar.get_style_context().add_class("toolbar")
         layout.add(toolbar)
@@ -707,12 +719,62 @@ class Browser:
                 return True
         return False
 
+    @property
+    def paper(self):
+        return self._paper
+
+    @paper.setter
+    def paper(self, desk):
+        self._paper = desk
+        if desk is not None:
+            # The reader updates its page number after a successful render.
+            # Ignore edits to the entry itself and use the committed page.
+            desk.number.connect("changed", self.publish_location)
+        self.publish_location()
+
+    def publish_location(self, *_):
+        if self.closed or not self.host.root or self.pending_reader:
+            return
+        if self.paper:
+            location = dict(kind="pdf", path=str(self.paper.path), reader=True,
+                            page=self.paper.page or self.paper.start_page)
+        elif self.catalog and self.catalog.active:
+            location = {"kind": "library"}
+        elif self.pdf_path():
+            location = dict(kind="pdf", path=str(self.pdf_path()), reader=False, page=None)
+        elif url := history_url(self.view.get_uri()):
+            location = dict(kind="web", url=urlsplit(url)._replace(query="", fragment="").geturl())
+        else:
+            location = {"kind": "start"}
+        if self.last_location != location:
+            self.last_location = location
+            self.send("location", location=location)
+
+    def restore(self, location):
+        if not self.host.root:
+            return
+        kind = location["kind"]
+        if kind == "library":
+            self.toggle_catalog()
+        elif kind == "web" and web_url(location["url"]):
+            self.navigate(location["url"])
+        elif kind == "pdf":
+            # Even a previously granted path can have been deleted or replaced.
+            path = location["path"]
+            if not Path(path).is_absolute() or not self.allow_pdf(path):
+                self.send("location", location={"kind": "start"})
+                return
+            if location["reader"]:
+                self.pending_reader = (self.pdf_uri, location["page"])
+            self.navigate(self.pdf_uri)
+
     def page_title(self):
         parts = urlsplit(self.view.get_uri() or "")
         fallback = Path(unquote(parts.path)).name if parts.scheme == "file" else parts.hostname
         return " ".join((self.view.get_title() or fallback or "新标签页").split())[:160]
 
     def title(self, *_):
+        self.publish_location()
         page_title = self.page_title()
         title = self.catalog.tab_title if self.catalog and self.catalog.active else page_title
         if title != self.last_title:
@@ -733,6 +795,7 @@ class Browser:
         self.uri()
 
     def uri(self, *_):
+        self.publish_location()
         self.paper_button.set_visible(self.pdf_path() is not None)
         self.update_star()
         if not self.editing:
@@ -760,6 +823,11 @@ class Browser:
         elif event == WebKit2.LoadEvent.COMMITTED:
             self.loaded = True
         elif not busy:
+            if self.pending_reader and self.view.get_uri() == self.pending_reader[0]:
+                _, page = self.pending_reader
+                self.pending_reader = None
+                if self.loaded and not (self.catalog and self.catalog.active):
+                    self.toggle_paper(start_page=page)
             self.paper_button.set_visible(self.pdf_path() is not None)
             self.title()
             self.update_star()
@@ -835,7 +903,7 @@ class Browser:
             self.view.grab_focus()
         return True
 
-    def toggle_paper(self):
+    def toggle_paper(self, *, start_page=None):
         if self.paper:
             self.leave_paper()
             return
@@ -851,7 +919,7 @@ class Browser:
         self.hide_find()
         self.view.hide()
         self.paper_button.set_label(" 预览 ")
-        self.paper = PaperDesk(self, path)
+        self.paper = PaperDesk(self, path, start_page=start_page)
         self.paper.start()
 
     def history(self, offset):
@@ -943,7 +1011,10 @@ class Browser:
         control = event.state & Gdk.ModifierType.CONTROL_MASK
         alt = event.state & Gdk.ModifierType.MOD1_MASK
         shift = event.state & Gdk.ModifierType.SHIFT_MASK
-        if control and alt and key == Gdk.KEY_k:
+        if control and alt and not shift and key in (Gdk.KEY_o, Gdk.KEY_v):
+            self.child.focus_x11(False)
+            self.send("switch_mode" if key == Gdk.KEY_o else "open_servers")
+        elif control and alt and key == Gdk.KEY_k:
             self.toggle_catalog()
         elif self.catalog and self.catalog.active and self.catalog.key(key, control, shift, alt):
             return True
@@ -1007,6 +1078,8 @@ class Browser:
         elif op == "hide":
             self.child.focus_x11(False)
             self.window.hide()
+        elif op == "restore":
+            self.restore(args["location"])
         elif op == "paper_library":
             self.toggle_catalog()
         elif op == "focus":

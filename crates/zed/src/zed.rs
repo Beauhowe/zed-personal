@@ -5,6 +5,8 @@ pub mod edit_prediction_registry;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_only_instance;
 mod migrate;
+#[cfg(target_os = "linux")]
+mod modes;
 #[cfg(target_os = "macos")]
 pub(crate) mod move_to_applications;
 mod open_listener;
@@ -189,6 +191,10 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if paths::data_dir().ends_with("zed-personal") {
+        browser::init(cx);
+    }
     #[cfg(target_os = "macos")]
     cx.on_action(|_: &Hide, cx| cx.hide());
     #[cfg(target_os = "macos")]
@@ -653,6 +659,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         #[cfg(target_os = "linux")]
         if paths::data_dir().ends_with("zed-personal") {
             agent_ui::training_monitor::install(workspace, window, cx);
+            modes::install(workspace, window, cx);
         }
         let panels_task = initialize_panels(window, cx);
         workspace.set_panels_task(panels_task);
@@ -2396,9 +2403,10 @@ pub fn load_default_keymap(cx: &mut App) {
 
     // The Linux keymap asset is also used on platforms without the WebKit helper.
     #[cfg(target_os = "linux")]
-    cx.bind_keys(
+    cx.bind_keys(filter_disabled_ai_bindings(
         [
             KeyBinding::new("ctrl-alt-u", browser::NewTab, Some("Workspace")),
+            KeyBinding::new("ctrl-alt-o", modes::SwitchMode, Some("Workspace")),
             KeyBinding::new(
                 "ctrl-alt-q",
                 agent_ui::training_monitor::Toggle,
@@ -2428,8 +2436,10 @@ pub fn load_default_keymap(cx: &mut App) {
             KeyBinding::new("ctrl-t", browser::NewTab, Some("Browser")),
         ]
         .into_iter()
-        .map(|binding| binding.with_meta(KeybindSource::Default.meta())),
-    );
+        .map(|binding| binding.with_meta(KeybindSource::Default.meta()))
+        .collect(),
+        cx,
+    ));
 
     if let Some(asset_path) = base_keymap.asset_path() {
         cx.bind_keys(filter_disabled_ai_bindings(
@@ -6379,6 +6389,8 @@ mod tests {
                 "branch_picker",
                 "bedrock",
                 "branches",
+                #[cfg(target_os = "linux")]
+                "browser",
                 "buffer_search",
                 "call_hierarchy",
                 "channel_modal",
@@ -6453,10 +6465,14 @@ mod tests {
                 "theme_selector",
                 "toast",
                 "toolchain",
+                #[cfg(target_os = "linux")]
+                "training_monitor",
                 "variable_list",
                 "vim",
                 "which_key",
                 "window",
+                #[cfg(target_os = "linux")]
+                "workbench",
                 "workspace",
                 "worktree_picker",
                 "zed",

@@ -29,6 +29,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         MenuItem::action("Toggle Right Dock", workspace::ToggleRightDock),
         MenuItem::action("Toggle Bottom Dock", workspace::ToggleBottomDock),
         MenuItem::action("Toggle All Docks", workspace::ToggleAllDocks),
+        #[cfg(target_os = "linux")]
+        MenuItem::action("工作模式…", super::modes::SwitchMode),
         MenuItem::submenu(Menu {
             name: "Editor Layout".into(),
             disabled: false,

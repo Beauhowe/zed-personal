@@ -1,3 +1,5 @@
+mod session;
+
 use std::cell::{Cell, RefCell};
 use std::process::Stdio;
 use std::rc::Rc;
@@ -7,17 +9,93 @@ use anyhow::{Context as _, Result, bail};
 use collections::HashMap;
 use futures::{AsyncBufReadExt, AsyncWriteExt, StreamExt, io::BufReader};
 use gpui::{
-    App, Bounds, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Task, Window, canvas,
-    prelude::*,
+    App, Bounds, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Pixels, Task, Window,
+    canvas, prelude::*,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
+use session::{Location, Session};
 use smol::channel::{Receiver, Sender};
 use ui::{Icon, IconName, prelude::*};
 use util::ResultExt;
-use workspace::{Item, ModalLayer, Workspace, item::ItemEvent, pane};
+use workspace::{Item, ItemHandle, ModalLayer, Pane, Workspace, item::ItemEvent, pane};
 
 gpui::actions!(browser, [NewTab, FocusAddress, OpenPaperLibrary]);
+
+pub(super) fn init(cx: &mut App) {
+    if paths::data_dir().ends_with("zed-personal") {
+        workspace::register_serializable_item::<Browser>(cx);
+    }
+}
+
+pub(super) enum Target {
+    Web,
+    Library,
+    Paper(std::path::PathBuf),
+    Reading,
+}
+
+// Stable per-tab identities let two views of the same document retain
+// independent positions without exposing addresses in mode preferences.
+pub(super) fn tab_key(item: &dyn ItemHandle, cx: &App) -> Option<String> {
+    Some(format!(
+        "browser:{}",
+        item.downcast::<Browser>()?.read(cx).session.key
+    ))
+}
+
+pub(super) fn activate_or_open(
+    workspace: &mut Workspace,
+    target: Target,
+    pane: Option<Entity<Pane>>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> EntityId {
+    let active = workspace.active_item(cx).map(|item| item.item_id());
+    let matching = workspace
+        .items_of_type::<Browser>(cx)
+        .filter(|tab| {
+            pane.as_ref()
+                .is_none_or(|pane| pane.read(cx).index_for_item(tab).is_some())
+        })
+        .filter_map(|tab| {
+            let priority = match (&target, &tab.read(cx).session.location) {
+                (Target::Web, Location::Start | Location::Web { .. }) => 1,
+                (Target::Library, Location::Library) => 1,
+                (Target::Paper(expected), Location::Pdf { path, .. }) if path == expected => 1,
+                (Target::Reading, Location::Pdf { path, .. })
+                    if workspace
+                        .project()
+                        .read(cx)
+                        .visible_worktrees(cx)
+                        .any(|tree| path.starts_with(tree.read(cx).abs_path())) =>
+                {
+                    2
+                }
+                (Target::Reading, Location::Library) => 1,
+                _ => return None,
+            };
+            Some((priority, Some(tab.entity_id()) == active, tab))
+        })
+        .max_by_key(|(priority, active, _)| (*priority, *active));
+    if let Some((_, _, tab)) = matching {
+        workspace.activate_item(&tab, true, true, window, cx);
+        return tab.entity_id();
+    }
+    let initial = match target {
+        Target::Web => None,
+        Target::Reading | Target::Library => Some(Command::PaperLibrary),
+        Target::Paper(path) => Some(Command::Restore {
+            location: Location::Pdf {
+                path,
+                reader: true,
+                page: None,
+            }
+            .validated(),
+        }),
+    };
+    add_tab(workspace, pane, initial, window, cx)
+}
 
 pub(super) fn open(
     workspace: &mut Workspace,
@@ -34,7 +112,7 @@ pub(super) fn open_paper_library(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    open_tab(workspace, Some(Command::PaperLibrary), window, cx);
+    activate_or_open(workspace, Target::Library, None, window, cx);
 }
 
 fn open_tab(
@@ -43,14 +121,35 @@ fn open_tab(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let tab = cx.new(|cx| Browser::new(workspace.modal_layer(), initial, window, cx));
-    workspace.add_item_to_active_pane(Box::new(tab), None, true, window, cx);
+    add_tab(workspace, None, initial, window, cx);
+}
+
+fn add_tab(
+    workspace: &mut Workspace,
+    pane: Option<Entity<Pane>>,
+    initial: Option<Command>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> EntityId {
+    let location = match &initial {
+        Some(Command::PaperLibrary) => Location::Library,
+        Some(Command::Navigate { url }) => Location::Web { url: url.clone() },
+        Some(Command::Restore { location }) => location.clone(),
+        _ => Location::Start,
+    };
+    let session = Session::new(location);
+    let tab = cx.new(|cx| Browser::new(workspace.modal_layer(), initial, session, window, cx));
+    let id = tab.entity_id();
+    let pane = pane.unwrap_or_else(|| workspace.active_pane().clone());
+    workspace.add_item(pane, Box::new(tab), None, true, true, window, cx);
+    id
 }
 
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Command {
     Show(Placement),
+    Restore { location: Location },
     PaperLibrary,
     Navigate { url: String },
     Notice { text: String },
@@ -63,6 +162,11 @@ enum Command {
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Event {
+    Location {
+        location: Location,
+    },
+    SwitchMode,
+    OpenServers,
     Title {
         title: String,
     },
@@ -274,6 +378,7 @@ impl Drop for VisibleSurface {
 }
 
 struct Browser {
+    session: Session,
     focus: FocusHandle,
     title: SharedString,
     surface: Rc<Surface>,
@@ -286,6 +391,7 @@ impl Browser {
     fn new(
         modals: &Entity<ModalLayer>,
         initial: Option<Command>,
+        session: Session,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -328,7 +434,8 @@ impl Browser {
         });
         Self {
             focus,
-            title: "Browser".into(),
+            title: session.location.label().into(),
+            session,
             surface,
             blocked: modals.read(cx).has_active_modal(),
             error: (!supported).then(|| "The embedded browser requires X11 or XWayland.".into()),
@@ -338,6 +445,13 @@ impl Browser {
 
     fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            Event::Location { location } => {
+                let location = location.validated();
+                if self.session.location != location {
+                    self.session.location = location;
+                    cx.emit(ItemEvent::UpdateTab);
+                }
+            }
             Event::Title { title } => {
                 let title: String = title.chars().filter(|c| !c.is_control()).take(80).collect();
                 self.title = if title.trim().is_empty() {
@@ -393,10 +507,16 @@ impl Browser {
                 });
             }
             Event::Focus => self.focus.focus(window, cx),
-            Event::Previous | Event::Next | Event::Palette => {
+            Event::Previous
+            | Event::Next
+            | Event::Palette
+            | Event::SwitchMode
+            | Event::OpenServers => {
                 self.surface.send(Command::Blur);
                 self.focus.focus(window, cx);
                 let action: Box<dyn gpui::Action> = match event {
+                    Event::SwitchMode => Box::new(super::modes::SwitchMode),
+                    Event::OpenServers => Box::new(super::modes::OpenServers),
                     Event::Next => Box::new(pane::ActivateNextItem::default()),
                     Event::Previous => Box::new(pane::ActivatePreviousItem::default()),
                     _ => Box::new(zed_actions::command_palette::Toggle),
