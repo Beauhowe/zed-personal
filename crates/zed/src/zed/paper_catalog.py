@@ -81,6 +81,8 @@ class PaperCatalog:
         self.db.execute("""CREATE TABLE IF NOT EXISTS paper_pages (
             doc TEXT NOT NULL, page INTEGER NOT NULL, body TEXT NOT NULL,
             PRIMARY KEY(doc,page)) WITHOUT ROWID""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS paper_glossary (
+            id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)""")
 
     def add(self, paper):
         # Reimporting a moved copy relinks it without overwriting manual edits.
@@ -93,8 +95,14 @@ class PaperCatalog:
                  len(paper.pages), time.time_ns(), paper.digest),
             ).rowcount
             if not inserted:
-                self.db.execute("UPDATE paper_catalog SET path=?,modified=? WHERE doc=? AND path!=?",
-                                (str(paper.path), time.time_ns(), paper.digest, str(paper.path)))
+                path, title = self.db.execute("SELECT path,title FROM paper_catalog WHERE doc=?",
+                                              (paper.digest,)).fetchone()
+                # An inferred title must not turn into shareable metadata after a rename.
+                if (title == " ".join(Path(path).stem.split())
+                        and paper.title == " ".join(paper.path.stem.split())):
+                    title = paper.title
+                self.db.execute("UPDATE paper_catalog SET path=?,title=?,modified=? WHERE doc=? AND path!=?",
+                                (str(paper.path), title, time.time_ns(), paper.digest, str(paper.path)))
                 return False
             self.db.executemany("INSERT INTO paper_pages(doc,page,body) VALUES(?,?,?)",
                                 ((paper.digest, i, page) for i, page in enumerate(paper.pages, 1)))
@@ -197,10 +205,14 @@ class PaperCatalog:
             ORDER BY page=? DESC, page LIMIT 1""", (doc, page)).fetchone()
         if not row:
             raise PaperError("所选论文缺少正文，请先做 OCR 并重新导入。")
-        title = record.title[:240]
-        if record.title == " ".join(Path(record.path).stem.split()):
-            title = "未署名论文"
-        return title, row[0], paper_fragment(row[1], query, 1998)
+        return paper_public_title(record.title, record.path), row[0], paper_fragment(row[1], query, 1998)
+
+
+def paper_public_title(title, path):
+    if (title in {" ".join(Path(path).stem.split()), " ".join(Path(path).name.split())}
+            or re.match(r"(?i)(?:/|~/|file:|[a-z]:[\\/]|\\\\)", title.lstrip())):
+        return "未署名论文"
+    return title[:240]
 
 
 def paper_markdown(record, notes, marks):
@@ -229,6 +241,10 @@ def paper_markdown(record, notes, marks):
 
 
 def export_paper(folder, record, notes, marks):
+    return export_paper_markdown(folder, record.title, paper_markdown(record, notes, marks))
+
+
+def export_paper_markdown(folder, name_hint, content):
     folder.mkdir(mode=0o700, exist_ok=True)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     directory = os.open(folder, flags)
@@ -236,8 +252,7 @@ def export_paper(folder, record, notes, marks):
         info = os.fstat(directory)
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise PaperError("导出目录必须是当前用户独享的目录。")
-        title = re.sub(r"[^\w -]", "_", record.title).strip()[:52] or "paper"
-        content = paper_markdown(record, notes, marks)
+        title = re.sub(r"[^\w -]", "_", name_hint).strip()[:52] or "paper"
         for number in range(1000):
             name = f"{title}{' (' + str(number) + ')' if number else ''}.md"
             try:

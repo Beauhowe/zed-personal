@@ -575,7 +575,11 @@ async fn run_browser(
             "\n",
             include_str!("paper_catalog.py"),
             "\n",
-            include_str!("paper_library.py")
+            include_str!("paper_library.py"),
+            "\n",
+            include_str!("paper_research.py"),
+            "\n",
+            include_str!("paper_research_view.py")
         ))
         .current_dir("/")
         .env("GDK_BACKEND", "x11")

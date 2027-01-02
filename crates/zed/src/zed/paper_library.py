@@ -80,6 +80,7 @@ class PaperLibrary:
         self.dirty = self.changing = self.searching = False
         self.offset = 0
         self.chosen = {}
+        self.research = None
         self.preview_rows = []
         self.exported = None
         self.box = library_column(8)
@@ -90,7 +91,7 @@ class PaperLibrary:
         self.readbar.get_style_context().add_class("toolbar")
         self.read_title = paper_label("", "heading")
         self.readbar.pack_start(self.read_title, True, True, 0)
-        paper_button(self.readbar, "返回论文库", browser.leave_paper)
+        self.return_button = paper_button(self.readbar, "返回论文库", browser.leave_paper)
         browser.layout.add(self.readbar)
         self.stack = Gtk.Stack()
         self.box.pack_start(self.stack, True, True, 0)
@@ -166,6 +167,8 @@ class PaperLibrary:
         left.add(actions)
         self.checked = paper_label("勾选 1–5 篇", "heading")
         actions.pack_start(self.checked, True, True, 0)
+        paper_button(actions, "科研助手", self.open_research).set_tooltip_text(
+            "按问题检索全库或勾选的论文，挑选原文证据并预览 AI 草稿    Ctrl+Shift+R")
         self.clear_choice = paper_button(actions, "清空", self.clear_selection)
         self.preview_button = paper_button(actions, "预览提问", self.preview, True)
         self.update_count()
@@ -261,6 +264,8 @@ class PaperLibrary:
     def focus(self):
         if self.browser.paper:
             self.browser.paper.canvas.events.grab_focus()
+        elif self.stack.get_visible_child_name() == "research":
+            self.research.focus()
         elif self.stack.get_visible_child_name() == "preview":
             self.question.grab_focus()
         else:
@@ -279,6 +284,11 @@ class PaperLibrary:
     def resume(self):
         self.readbar.hide()
         self.box.show()
+        if self.stack.get_visible_child_name() == "research":
+            self.tab_title = "科研助手"
+            self.browser.title()
+            self.research.focus()
+            return
         self.tab_title = "论文库"
         self.browser.title()
         self.categories()
@@ -294,6 +304,8 @@ class PaperLibrary:
 
     def cancel(self):
         self.stop_search()
+        if self.research:
+            self.research.cancel()
         if self.import_stop:
             self.import_stop.set()
 
@@ -309,7 +321,7 @@ class PaperLibrary:
         if self.import_stop:
             self.tell("导入中，请先取消或等待导入完成。")
             return
-        self.stop_search()
+        self.cancel()
         self.active = False
         self.box.hide()
         self.stack.set_visible_child_name("main")
@@ -331,10 +343,16 @@ class PaperLibrary:
             if control and shift and key == Gdk.KEY_a:
                 self.browser.paper.ask()
                 return True
+        elif self.stack.get_visible_child_name() == "research":
+            if self.research.key(key, control, shift):
+                return True
         elif self.stack.get_visible_child_name() == "preview":
             if key == Gdk.KEY_Escape:
                 self.back()
                 return True
+        elif control and shift and key == Gdk.KEY_r:
+            self.open_research()
+            return True
         elif control and key == Gdk.KEY_l:
             self.path.grab_focus()
             self.path.select_region(0, -1)
@@ -678,16 +696,20 @@ class PaperLibrary:
     def open_current(self, mark=None):
         if not self.record or not self.ready():
             return
+        self.open_page(self.record.doc, mark.page if mark else self.hit.page, mark)
+
+    def open_page(self, doc, page, mark=None):
         self.stop_search()
-        record = self.catalog.get(self.record.doc)
+        record = self.catalog.get(doc)
         self.tab_title = record.title
         self.browser.title()
         self.box.hide()
         self.read_title.set_text(record.title)
+        research = self.stack.get_visible_child_name() == "research"
+        self.return_button.set_label("返回科研助手" if research else "返回论文库")
         self.readbar.show_all()
         self.browser.paper = PaperDesk(self.browser, Path(record.path), expected=record.doc,
-                                       start_page=mark.page if mark else self.hit.page,
-                                       start_mark=mark)
+                                       start_page=page, start_mark=mark)
         self.browser.paper.start()
 
     @library_action
@@ -727,6 +749,18 @@ class PaperLibrary:
         self.checked.set_text(f"已选 {count} / 5 篇" if count else "勾选 1–5 篇")
         self.preview_button.set_sensitive(bool(count))
         self.clear_choice.set_sensitive(bool(count))
+
+    @library_action
+    def open_research(self):
+        if not self.ready():
+            return
+        if self.import_stop:
+            self.tell("请等待导入完成后再检索。")
+            return
+        self.stop_search()
+        if self.research is None:
+            self.research = ResearchView(self)
+        self.research.open()
 
     @library_action
     def preview(self):
