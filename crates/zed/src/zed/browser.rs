@@ -213,6 +213,7 @@ enum Event {
     },
     SwitchMode,
     OpenServers,
+    OpenPersonal,
     OpenWriting,
     CompileLatex,
     Title {
@@ -559,6 +560,7 @@ impl Browser {
             | Event::Next
             | Event::Palette
             | Event::SwitchMode
+            | Event::OpenPersonal
             | Event::OpenWriting
             | Event::CompileLatex
             | Event::OpenServers => {
@@ -567,6 +569,7 @@ impl Browser {
                 let action: Box<dyn gpui::Action> = match event {
                     Event::SwitchMode => Box::new(super::modes::SwitchMode),
                     Event::OpenServers => Box::new(super::modes::OpenServers),
+                    Event::OpenPersonal => Box::new(super::personal::OpenPersonalSettings),
                     Event::OpenWriting => Box::new(super::writing::OpenWriting),
                     Event::CompileLatex => Box::new(super::writing::CompileLatex),
                     Event::Next => Box::new(pane::ActivateNextItem::default()),

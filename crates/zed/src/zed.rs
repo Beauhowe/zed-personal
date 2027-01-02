@@ -11,6 +11,8 @@ mod modes;
 pub(crate) mod move_to_applications;
 mod open_listener;
 mod open_url_modal;
+#[cfg(target_os = "linux")]
+mod personal;
 mod quick_action_bar;
 pub mod remote_debug;
 #[cfg(target_os = "linux")]
@@ -665,6 +667,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             agent_ui::training_monitor::install(workspace, window, cx);
             modes::install(workspace, window, cx);
             writing::install(workspace, cx);
+            workspace.register_action(personal::open);
             workspace.register_action(servers::open);
         }
         let panels_task = initialize_panels(window, cx);
@@ -2413,6 +2416,11 @@ pub fn load_default_keymap(cx: &mut App) {
         [
             KeyBinding::new("ctrl-alt-u", browser::NewTab, Some("Workspace")),
             KeyBinding::new("ctrl-alt-o", modes::SwitchMode, Some("Workspace")),
+            KeyBinding::new(
+                "ctrl-alt-n",
+                personal::OpenPersonalSettings,
+                Some("Workspace"),
+            ),
             KeyBinding::new("ctrl-alt-shift-d", writing::OpenWriting, Some("Workspace")),
             KeyBinding::new("ctrl-alt-shift-t", writing::CompileLatex, Some("Workspace")),
             KeyBinding::new("ctrl-alt-v", modes::OpenServers, Some("Workspace")),
@@ -6447,6 +6455,8 @@ mod tests {
                 "outline",
                 "outline_panel",
                 "pane",
+                #[cfg(target_os = "linux")]
+                "personal",
                 "picker",
                 "project_bookmarks",
                 "project_panel",

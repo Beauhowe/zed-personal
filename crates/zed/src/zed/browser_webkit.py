@@ -1017,6 +1017,7 @@ class Browser:
         shortcuts = {
             (False, Gdk.KEY_o): "switch_mode",
             (False, Gdk.KEY_v): "open_servers",
+            (False, Gdk.KEY_n): "open_personal",
             (True, Gdk.KEY_d): "open_writing",
             (True, Gdk.KEY_t): "compile_latex",
         }

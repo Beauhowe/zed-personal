@@ -63,6 +63,11 @@ use zed_actions::OpenRemote;
 
 pub use onboarding_banner::restore_banner;
 
+#[cfg(target_os = "linux")]
+pub struct ApplicationMenuLabels(pub fn(&str) -> Option<&'static str>);
+#[cfg(target_os = "linux")]
+impl gpui::Global for ApplicationMenuLabels {}
+
 const MAX_PROJECT_NAME_LENGTH: usize = 40;
 const MAX_BRANCH_NAME_LENGTH: usize = 40;
 const MAX_SHORT_SHA_LENGTH: usize = 8;

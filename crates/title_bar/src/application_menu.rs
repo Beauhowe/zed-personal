@@ -48,6 +48,8 @@ pub struct ApplicationMenu {
     entries: SmallVec<[MenuEntry; 8]>,
     pending_menu_open: Option<String>,
     _settings_subscription: Subscription,
+    #[cfg(target_os = "linux")]
+    _labels_subscription: Option<Subscription>,
 }
 
 impl ApplicationMenu {
@@ -61,13 +63,7 @@ impl ApplicationMenu {
                 let new_disable_ai = DisableAiSettings::get_global(cx).disable_ai;
                 if new_disable_ai != disable_ai {
                     disable_ai = new_disable_ai;
-                    for entry in &application_menu.entries {
-                        if entry.handle.is_deployed() {
-                            entry.handle.hide(cx);
-                        }
-                    }
-                    let menus = cx.get_menus().unwrap_or_default();
-                    application_menu.entries = Self::build_entries(menus);
+                    application_menu.reload(cx);
                 }
                 cx.notify();
             });
@@ -76,7 +72,26 @@ impl ApplicationMenu {
             entries,
             pending_menu_open: None,
             _settings_subscription: settings_subscription,
+            #[cfg(target_os = "linux")]
+            _labels_subscription: cx
+                .try_global::<crate::ApplicationMenuLabels>()
+                .is_some()
+                .then(|| {
+                    cx.observe_global::<crate::ApplicationMenuLabels>(|menu, cx| {
+                        menu.reload(cx);
+                        cx.notify();
+                    })
+                }),
         }
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        for entry in &self.entries {
+            if entry.handle.is_deployed() {
+                entry.handle.hide(cx);
+            }
+        }
+        self.entries = Self::build_entries(cx.get_menus().unwrap_or_default());
     }
 
     fn build_entries(menus: Vec<OwnedMenu>) -> SmallVec<[MenuEntry; 8]> {
@@ -256,6 +271,14 @@ impl ApplicationMenu {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        // User bindings may still name a menu by its original label.
+        #[cfg(target_os = "linux")]
+        if let Some(labels) = _cx.try_global::<crate::ApplicationMenuLabels>()
+            && let Some(name) = (labels.0)(&action.0)
+        {
+            self.pending_menu_open = Some(name.into());
+            return;
+        }
         self.pending_menu_open = Some(action.0.clone());
     }
 
