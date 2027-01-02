@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(dirname "$(dirname "$(readlink -f -- "$0")")")"
+binary="$root/libexec/zed-editor"
+profile="${XDG_DATA_HOME:-$HOME/.local/share}/zed-personal"
+
+case "${1:-}" in
+    --version|-v) printf '%s\n' 'Zed Personal @VERSION@'; exit 0 ;;
+    --help|-h) printf '%s\n' 'Usage: zed-personal [--] [FILE | DIRECTORY]...'; exit 0 ;;
+    --) shift ;;
+esac
+
+if [[ -z "${DISPLAY:-}" ]]; then
+    echo 'Zed Personal requires X11 or XWayland. No DISPLAY was found.' >&2
+    exit 1
+fi
+if [[ "$profile" != /* ]]; then
+    echo 'XDG_DATA_HOME must be an absolute path.' >&2
+    exit 1
+fi
+if [[ ! -d "$profile" ]]; then
+    mkdir -p -m 700 -- "$profile"
+fi
+
+# Treat filenames as paths even if they resemble editor flags or a URI.
+paths=()
+for path in "$@"; do
+    case "$path" in
+        /*) paths+=("$path") ;;
+        *) paths+=("$PWD/$path") ;;
+    esac
+done
+unset WAYLAND_DISPLAY WAYLAND_SOCKET
+export ZED_RELEASE_CHANNEL=dev
+export ZED_UPDATE_EXPLANATION="Use the Zed Personal release package to update this build."
+exec "$binary" --user-data-dir "$profile" -- "${paths[@]}"

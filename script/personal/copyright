@@ -1,0 +1,22 @@
+Zed Personal @VERSION@ is a modified build of Zed by the Zed Personal
+contributors. It includes local conversation tools, training and experiment
+views, an SSH window, a browser, paper tools, and project layouts.
+
+Upstream source and contributors
+https://github.com/zed-industries/zed/tree/v1.33.0
+
+Corresponding source and build scripts for this distribution
+https://github.com/Beauhowe/zed-personal/tree/v@VERSION@
+https://github.com/Beauhowe/zed-personal/archive/refs/tags/v@VERSION@.tar.gz
+
+Copyright belongs to Zed Industries, the Zed contributors, the Zed Personal
+contributors, and the authors named in the accompanying notices.
+The editor is distributed under GPL-3.0-or-later with Apache-2.0 components
+where marked. See LICENSE-GPL and LICENSE-APACHE. No warranty is provided.
+Zed Personal is an independent fork. Zed names and artwork identify the
+upstream project and do not imply endorsement.
+
+The adjacent notices include Rust dependencies (third-party.md), WebRTC
+(WebRTC.md), themes (themes.txt), icons (icons.txt), and fonts (lilex.txt
+and ibm-plex-sans.txt). Optional translation models are downloaded separately
+by the user. See USAGE.zh-CN.md.

@@ -3,11 +3,25 @@
 set -euo pipefail
 
 root="$(dirname "$(dirname "$(readlink -f "$0")")")"
-binary="$root/target/debug/zed"
+build="${ZED_PERSONAL_BUILD:-release-fast}"
+case "$build" in
+    debug|release-fast) ;;
+    *) echo 'ZED_PERSONAL_BUILD must be debug or release-fast.' >&2; exit 2 ;;
+esac
+binary="$root/target/$build/zed"
+if [[ ! -x "$binary" && -z "${ZED_PERSONAL_BUILD:-}" ]]; then
+    binary="$root/target/debug/zed"
+fi
 profile="${XDG_DATA_HOME:-$HOME/.local/share}/zed-personal"
 
+case "${1:-}" in
+    --version|-v) printf '%s\n' 'Zed Personal 1.0.0'; exit 0 ;;
+    --help|-h) printf '%s\n' 'Usage: zed-personal [--] [FILE | DIRECTORY]...'; exit 0 ;;
+    --) shift ;;
+esac
+
 if [[ ! -x "$binary" ]]; then
-    printf 'Build the personal editor first: cd %q && cargo build --locked -p zed --bin zed\n' "$root" >&2
+    printf 'Build the personal editor first: cd %q && cargo build --locked --profile %s -p zed --bin zed\n' "$root" "${build/debug/dev}" >&2
     exit 1
 fi
 if [[ -z "${DISPLAY:-}" ]]; then
@@ -17,6 +31,13 @@ fi
 
 # Development builds watch the checkout for grammar changes. Resolve user
 # paths before switching to that directory, including paths with spaces.
+if [[ "$profile" != /* ]]; then
+    echo 'XDG_DATA_HOME must be an absolute path.' >&2
+    exit 1
+fi
+if [[ ! -d "$profile" ]]; then
+    mkdir -p -m 700 -- "$profile"
+fi
 paths=()
 for path in "$@"; do
     case "$path" in
@@ -24,7 +45,9 @@ for path in "$@"; do
         *) paths+=("$PWD/$path") ;;
     esac
 done
-cd "$root"
+if [[ "$binary" == "$root/target/debug/zed" ]]; then
+    cd "$root"
+fi
 unset WAYLAND_DISPLAY WAYLAND_SOCKET
 export ZED_RELEASE_CHANNEL=dev
 export ZED_UPDATE_EXPLANATION="This is a personal build. Update the source checkout and rebuild it."

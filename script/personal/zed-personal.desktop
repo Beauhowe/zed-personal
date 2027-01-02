@@ -1,0 +1,18 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Zed Personal
+GenericName=Code Editor
+GenericName[zh_CN]=代码编辑器
+Comment=Edit projects, read papers and monitor training
+Comment[zh_CN]=编辑项目、阅读论文和监控训练任务
+TryExec=zed-personal
+Exec=zed-personal %F
+Icon=zed-personal
+Terminal=false
+StartupNotify=true
+StartupWMClass=dev.zed.Zed-Dev
+Categories=Development;IDE;
+Keywords=zed;editor;code;research;
+Keywords[zh_CN]=zed;编辑器;开发;科研;训练;
+MimeType=text/plain;application/x-zerosize;

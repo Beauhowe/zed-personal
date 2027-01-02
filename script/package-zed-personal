@@ -1,0 +1,240 @@
+#!/usr/bin/python3 -I
+"""Package a release build for Ubuntu 24.04 amd64 without installing it."""
+
+import argparse
+import hashlib
+import html
+import mmap
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parent.parent
+ASSETS = ROOT / "script/personal"
+VERSION = "1.0.0"
+NAME = "zed-personal"
+TRIPLE = "x86_64-unknown-linux-gnu"
+PACKAGE = f"{NAME}_{VERSION}_amd64.deb"
+ARCHIVE = f"{NAME}-{VERSION}-linux-x86_64.tar.zst"
+
+LIBRARIES = {
+    "ld-linux-x86-64.so.2": "libc6 (>= 2.39)",
+    "libc.so.6": "libc6 (>= 2.39)",
+    "libm.so.6": "libc6 (>= 2.39)",
+    "libpthread.so.0": "libc6 (>= 2.39)",
+    "libdl.so.2": "libc6 (>= 2.39)",
+    "libgcc_s.so.1": "libgcc-s1",
+    "libstdc++.so.6": "libstdc++6 (>= 12)",
+    "libxcb.so.1": "libxcb1",
+    "libX11.so.6": "libx11-6",
+    "libX11-xcb.so.1": "libx11-xcb1",
+    "libxkbcommon.so.0": "libxkbcommon0",
+    "libxkbcommon-x11.so.0": "libxkbcommon-x11-0",
+    "libglib-2.0.so.0": "libglib2.0-0t64",
+    "libgio-2.0.so.0": "libglib2.0-0t64",
+    "libgobject-2.0.so.0": "libglib2.0-0t64",
+    "libasound.so.2": "libasound2t64",
+    "libz.so.1": "zlib1g",
+}
+# GPU, browser, SSH and PDF helpers also use libraries and commands outside DT_NEEDED.
+RUNTIME = {
+    "bash", "coreutils", "libvulkan1", "libegl1", "libva2", "libva-drm2", "libfontconfig1",
+    "libx11-6", "python3 (>= 3.12)", "python3-gi", "gir1.2-gtk-3.0", "gir1.2-webkit2-4.1 (>= 2.40)",
+    "poppler-utils", "bubblewrap", "util-linux", "openssh-client", "ca-certificates",
+}
+RECOMMENDS = "git, xdg-utils, xdg-desktop-portal, xwayland, fonts-noto-cjk, x-terminal-emulator"
+
+
+def run(*args, **options):
+    return subprocess.run(args, check=True, cwd=ROOT, **options)
+
+
+def read_output(*args):
+    return run(*args, stdout=subprocess.PIPE, encoding="utf-8").stdout
+
+
+def check_private_paths(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+        raise ValueError(f"missing or unsafe input: {path.name}")
+    with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        # Prefix maps may legitimately leave /build/.cache/zed-personal/ in Rust diagnostics.
+        markers = [os.fsencode(ROOT) + b"/", os.fsencode(Path.home()) + b"/"]
+        private_path = rb"/(?:home|Users)/[^/\x00 ]{1,128}/(?:\.cache/zed-personal|\.cargo/registry|\.rustup/toolchains|Documents|Desktop)/"
+        markers.extend(b"/build/" + folder + b"/" for folder in (b"Documents", b"Desktop", b"Downloads", b".config"))
+        if ROOT.is_relative_to(Path.home()):
+            markers.append(b"/build/" + os.fsencode(ROOT.relative_to(Path.home())) + b"/")
+        if any(data.find(marker) >= 0 for marker in markers) or re.search(private_path, data):
+            raise ValueError(f"{path.name} contains local build paths. Apply the checkout prefix map after the home map.")
+
+
+def prepare_editor(binary, target):
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError("--binary must be an executable Zed Personal build")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    run("strip", "--strip-unneeded", "-o", target, binary)
+    target.chmod(0o755)
+    if read_output("patchelf", "--print-rpath", target).strip():
+        # Removing the ELF tag alone can leave its original private path in .dynstr.
+        run("patchelf", "--set-rpath", "/", target)
+        run("patchelf", "--remove-rpath", target)
+    info = read_output("readelf", "-W", "-h", "-d", "-l", "--version-info", target)
+    if "X86-64" not in info or "/lib64/ld-linux-x86-64.so.2" not in info:
+        raise ValueError("expected a Linux amd64 glibc executable")
+    if "(RUNPATH)" in info or "(RPATH)" in info:
+        raise ValueError("unexpected dynamic library search path")
+    requirements = re.findall(r"Name: GLIBC_(\d+)\.(\d+)", info)
+    if any((int(major), int(minor)) > (2, 39) for major, minor in requirements):
+        raise ValueError("glibc is newer than Ubuntu 24.04 supports")
+    needed = set(re.findall(r"Shared library: \[([^\]]+)\]", info))
+    if not needed or needed - LIBRARIES.keys():
+        raise ValueError(f"review unmapped runtime libraries: {sorted(needed - LIBRARIES.keys())}")
+    with target.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if data.find(b"dev asset loading requires running from within the checkout") >= 0:
+            raise ValueError("development builds use checkout files. Build with --profile release-fast or --release.")
+        if data.find(b"--watch-parent") < 0 or data.find(b"ssh-training") < 0:
+            raise ValueError("expected the Zed Personal editor, not a CLI or upstream build")
+    check_private_paths(target)
+    return sorted(RUNTIME | {LIBRARIES[lib] for lib in needed})
+
+
+def third_party(supplied):
+    if supplied:
+        data = supplied.read_text(encoding="utf-8")
+    else:
+        if read_output("cargo", "about", "--version").strip() != "cargo-about 0.8.2":
+            raise ValueError("install cargo-about with cargo install --locked cargo-about@0.8.2")
+        data = read_output("cargo", "about", "generate", "--locked", "--fail",
+                           "--manifest-path", ROOT / "crates/zed/Cargo.toml", "--target", TRIPLE,
+                           "-c", "script/licenses/zed-licenses.toml", "script/licenses/template.md.hbs")
+    if not all(text in data for text in ("Overview of licenses", "All license texts", "Used by:", "[serde ")):
+        raise ValueError("expected cargo-about output generated using the Zed template")
+    return html.unescape(data)
+
+
+def write(path, text, mode=0o644):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+
+
+def copy(source, target, mode=0o644):
+    if not source.is_file() or source.is_symlink():
+        raise ValueError(f"missing regular input file: {source.name}")
+    target.parent.mkdir(exist_ok=True, parents=True)
+    shutil.copyfile(source, target)
+    target.chmod(mode)
+
+
+def populate(bundle, dependencies, licenses, webrtc):
+    share = bundle / "share"
+    docs = share / "doc" / NAME
+    for source, target in [(NAME, bundle / "bin" / NAME), ("copyright", docs / "copyright"),
+                           ("USAGE.zh-CN.md", docs / "USAGE.zh-CN.md")]:
+        text = (ASSETS / source).read_text(encoding="utf-8").replace("@VERSION@", VERSION)
+        write(target, text, 0o755 if source == NAME else 0o644)
+    desktop = share / f"applications/{NAME}.desktop"
+    copy(ASSETS / desktop.name, desktop)
+    run("desktop-file-validate", desktop)
+    for size, suffix in ((512, ""), (1024, "@2x")):
+        copy(ROOT / f"crates/zed/resources/app-icon-dev{suffix}.png",
+             share / f"icons/hicolor/{size}x{size}/apps/{NAME}.png")
+    # The translator's self-test locates its worker relative to the setup script.
+    for path, mode in (("script/setup-paper-translator", 0o755),
+                       ("crates/zed/src/zed/paper_translate.py", 0o644)):
+        copy(ROOT / path, bundle / path, mode)
+    for source, dest in (("LICENSE-GPL", "LICENSE-GPL"), ("LICENSE-APACHE", "LICENSE-APACHE"),
+                         ("assets/themes/LICENSES", "themes.txt"), ("assets/icons/LICENSES", "icons.txt"),
+                         ("assets/fonts/lilex/OFL.txt", "lilex.txt"),
+                         ("assets/fonts/ibm-plex-sans/license.txt", "ibm-plex-sans.txt")):
+        copy(ROOT / source, docs / dest)
+    if not webrtc or "WebRTC project authors" not in webrtc.read_text(encoding="utf-8"):
+        raise ValueError("supply --webrtc-license or set LK_CUSTOM_WEBRTC to the build's WebRTC directory")
+    copy(webrtc, docs / "WebRTC.md")
+    write(docs / "third-party.md", third_party(licenses))
+    write(docs / "dependencies.txt", "\n".join(dependencies) + f"\n\nRecommended packages\n{RECOMMENDS}\n")
+    for path in bundle.rglob("*"):
+        if path.is_file() and path.name != "zed-editor":
+            check_private_paths(path)
+
+
+def debian(bundle, destination, dependencies):
+    staging = bundle.parent / "debian"
+    (staging / "opt").mkdir(parents=True)
+    (staging / "usr/bin").mkdir(parents=True)
+    (bundle / "share").rename(staging / "usr/share")
+    bundle.rename(staging / "opt" / NAME)
+    (staging / "usr/bin" / NAME).symlink_to(f"../../opt/{NAME}/bin/{NAME}")
+    desktop = staging / "usr/share/applications" / f"{NAME}.desktop"
+    write(desktop, desktop.read_text(encoding="utf-8").replace(f"Exec={NAME}", f"Exec=/usr/bin/{NAME}"))
+    run("desktop-file-validate", desktop)
+    size = sum((path.lstat().st_size + 1023) // 1024 for path in staging.rglob("*"))
+    write(staging / "DEBIAN/control", f"""Package: {NAME}
+Version: {VERSION}
+Architecture: amd64
+Maintainer: Zed Personal contributors <Beauhowe@users.noreply.github.com>
+Section: editors
+Priority: optional
+Installed-Size: {size}
+Depends: {', '.join(dependencies)}
+Recommends: {RECOMMENDS}
+Homepage: https://github.com/Beauhowe/zed-personal
+Description: Zed Personal desktop editor for Ubuntu 24.04
+ Independent editor based on Zed with local conversation tools, a browser,
+ paper search, and local and remote training monitors.
+""")
+    run("dpkg-deb", "--build", "--root-owner-group", "--threads-max=1", "-Zzstd", "-z6",
+        staging, destination)
+
+
+def package(options):
+    output = options.output_dir.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output, prefix=".zed-personal-") as temporary:
+        work = Path(temporary)
+        bundle = work / NAME
+        dependencies = prepare_editor(options.binary.resolve(), bundle / "libexec/zed-editor")
+        populate(bundle, dependencies, options.licenses, options.webrtc_license)
+        files = []
+        if options.format in ("tar.zst", "both"):
+            files.append(work / ARCHIVE)
+            run("tar", "--sort=name", "--owner=0", "--group=0", "--numeric-owner",
+                "--mtime=@" + os.environ["SOURCE_DATE_EPOCH"], "-I", "zstd -q -T1 -6",
+                "-cf", files[-1], "-C", work, NAME)
+        if options.format in ("deb", "both"):
+            files.append(work / PACKAGE)
+            debian(bundle, files[-1], dependencies)
+        for artifact in files:
+            with artifact.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            line = f"{digest}  {artifact.name}"
+            checksum = work / (artifact.name + ".sha256")
+            write(checksum, line + "\n")
+            artifact.replace(output / artifact.name)
+            checksum.replace(output / checksum.name)
+            print(line)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True, help="release or release-fast zed executable")
+    parser.add_argument("--output-dir", type=Path, required=True, help="directory for packages and SHA-256 checksums")
+    parser.add_argument("--licenses", type=Path, help="reuse cargo-about report for this source version")
+    library = os.environ.get("LK_CUSTOM_WEBRTC")
+    parser.add_argument("--webrtc-license", type=Path, default=Path(library) / "LICENSE.md" if library else None)
+    parser.add_argument("--format", choices=("deb", "tar.zst", "both"), default="both")
+    options = parser.parse_args()
+    os.environ["LC_ALL"] = "C.UTF-8"
+    os.environ.setdefault("SOURCE_DATE_EPOCH", "0")
+    os.umask(0o022)
+    try:
+        package(options)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Packaging failed: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

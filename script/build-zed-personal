@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$(readlink -f -- "$0")")/.."
+if [[ "$(uname -sm)" != "Linux x86_64" ]]; then
+    echo "Zed Personal packages target Linux x86_64." >&2
+    exit 1
+fi
+export CC="${CC:-clang}" CXX="${CXX:-clang++}"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-clang}"
+export CARGO_PROFILE_RELEASE_FAST_DEBUG=0 CARGO_PROFILE_RELEASE_FAST_OPT_LEVEL=1
+export CARGO_PROFILE_RELEASE_FAST_STRIP=symbols CARGO_PROFILE_RELEASE_FAST_CODEGEN_UNITS=32
+export ZED_RELEASE_CHANNEL=dev
+# Setting RUSTFLAGS replaces the checkout's Cargo configuration, including tokio_unstable.
+RUSTFLAGS="${RUSTFLAGS:--Csymbol-mangling-version=v0 --cfg tokio_unstable -Clink-arg=-fuse-ld=lld}"
+# The last matching map wins when a checkout lives under the user's home directory.
+export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/usr/src/zed-personal"
+native_maps="-ffile-prefix-map=$HOME=/build -ffile-prefix-map=$PWD=/usr/src/zed-personal"
+export CFLAGS="${CFLAGS:-} $native_maps" CXXFLAGS="${CXXFLAGS:-} $native_maps"
+exec cargo build --locked --profile release-fast -p zed --bin zed "$@"
