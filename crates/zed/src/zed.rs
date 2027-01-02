@@ -13,6 +13,8 @@ mod open_listener;
 mod open_url_modal;
 mod quick_action_bar;
 pub mod remote_debug;
+#[cfg(target_os = "linux")]
+mod servers;
 pub mod telemetry_log;
 #[cfg(all(target_os = "macos", feature = "visual-tests"))]
 pub mod visual_tests;
@@ -660,6 +662,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         if paths::data_dir().ends_with("zed-personal") {
             agent_ui::training_monitor::install(workspace, window, cx);
             modes::install(workspace, window, cx);
+            workspace.register_action(servers::open);
         }
         let panels_task = initialize_panels(window, cx);
         workspace.set_panels_task(panels_task);
@@ -2407,6 +2410,7 @@ pub fn load_default_keymap(cx: &mut App) {
         [
             KeyBinding::new("ctrl-alt-u", browser::NewTab, Some("Workspace")),
             KeyBinding::new("ctrl-alt-o", modes::SwitchMode, Some("Workspace")),
+            KeyBinding::new("ctrl-alt-v", modes::OpenServers, Some("Workspace")),
             KeyBinding::new(
                 "ctrl-alt-q",
                 agent_ui::training_monitor::Toggle,
